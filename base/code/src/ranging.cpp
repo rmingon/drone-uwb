@@ -217,6 +217,8 @@ static const uint16_t s_peers[] = ANCHOR_PEERS;
 static const size_t s_peer_count = sizeof(s_peers) / sizeof(s_peers[0]);
 static size_t s_next_peer = 0;
 static int64_t s_next_survey_us = 0;
+static uint32_t s_survey_attempts = 0;
+static uint32_t s_survey_answers = 0;
 
 /**
  * Plays tag towards one peer. The peer is the one that computes and reports the
@@ -236,9 +238,17 @@ static void survey_next_peer(void)
         }
 
         const RangeResult result = DW1000NgRTLS::tagRangeSingle(peer, UWB_FINAL_MESSAGE_DELAY_US);
-        if (!result.success) {
-            ESP_LOGD(TAG, "anchor %u did not answer the survey", peer);
+
+        /* The peer is the one that ends up with the distance, so this side only
+           learns whether the exchange completed. Logged at INFO because a
+           survey that never completes is otherwise completely silent. */
+        s_survey_attempts++;
+        if (result.success) {
+            s_survey_answers++;
         }
+        ESP_LOGI(TAG, "survey anchor %u: %s (%lu answered of %lu)", peer,
+                 result.success ? "ok" : "no answer",
+                 (unsigned long)s_survey_answers, (unsigned long)s_survey_attempts);
         /* result.next points further down the chain; ignore it, the peer list
            says who to talk to. */
         return;
@@ -323,6 +333,8 @@ bool ranging_poll(ranging_measure_t *out)
                                                             TAG_BLINK_RATE_MS),
                            out);
         }
+        ESP_LOGD(TAG, "ignored a %u byte frame, first byte 0x%02x, byte 9 0x%02x", (unsigned)len,
+                 frame[0], frame[9]);
         return false;
     }
 
