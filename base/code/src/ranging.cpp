@@ -224,84 +224,110 @@ void ranging_init(uint16_t antenna_delay)
 
 #ifdef RANGING_TX_PROBE
 /* ------------------------------------------------------ transmit probe -- */
-/* Diagnostic build only. Fires a frame under three conditions and dumps the
-   chip state each time, so a transmitter that refuses to start can be blamed
-   on the profile, on a missing TRXOFF, or on neither. */
+/* Diagnostic build only. v1 showed that a lone immediate TX right after init
+   always goes out, yet the real poll fails with HPDWARN about half the time
+   and every TX reports done in ~100 us, which no 2048 symbol preamble can do.
+   v2 measures instead of assuming: raw register readback, TX bursts at two
+   SPI clocks to expose a marginal bus, and TX issued while the receiver is
+   still armed, which is the state the main loop is actually in. */
 
 #include <DW1000NgRegisters.hpp>
+#include <SPIporting.hpp>
 
-static void probe_dump(const char *when)
+static void probe_hex(const char *name, byte reg, uint16_t sub, uint16_t n)
 {
-    byte st[5] = {0}, ctrl[4] = {0}, state[5] = {0};
-    DW1000Ng::readRegisterRaw(SYS_STATUS, NO_SUB, st, 5);
-    DW1000Ng::readRegisterRaw(SYS_CTRL, NO_SUB, ctrl, 4);
-    DW1000Ng::readRegisterRaw(0x19 /* SYS_STATE */, NO_SUB, state, 5);
-    ESP_LOGI(TAG, "  [%s] SYS_STATUS=%02x%02x%02x%02x%02x  SYS_CTRL=%02x%02x%02x%02x  SYS_STATE=%02x%02x%02x%02x%02x",
-             when, st[4], st[3], st[2], st[1], st[0],
-             ctrl[3], ctrl[2], ctrl[1], ctrl[0],
-             state[4], state[3], state[2], state[1], state[0]);
+    byte b[8] = {0};
+    DW1000Ng::readRegisterRaw(reg, sub, b, n);
+    char txt[24];
+    int p = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        p += snprintf(txt + p, sizeof(txt) - p, "%02x", b[i]);
+    }
+    ESP_LOGI(TAG, "  %-10s = %s", name, txt);
 }
 
-static void probe_tx(const char *label, bool trxoff_first)
+static void probe_clear_status(void)
+{
+    byte all[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
+    DW1000Ng::writeRegisterRaw(SYS_STATUS, NO_SUB, all, 5);
+}
+
+/* One immediate TX. True if TXFRS arrived within 50 ms; dumps the chip on failure. */
+static bool probe_one_tx(int64_t *dur_us, bool dump_on_fail)
 {
     byte payload[10] = {0x41, 0x88, 0x00, 0x9A, 0x60, 0x02, 0x00, ANCHOR_ADDRESS, 0x00, 0x21};
-    ESP_LOGI(TAG, "PROBE %s", label);
-    probe_dump("before");
-    if (trxoff_first) {
-        DW1000Ng::forceTRxOff();
-        probe_dump("after trxoff");
-    }
+    probe_clear_status();
     DW1000Ng::setTransmitData(payload, sizeof(payload));
-    DW1000Ng::startTransmit();
-    probe_dump("just after TXSTRT");
-
     const int64_t t0 = esp_timer_get_time();
+    DW1000Ng::startTransmit();
+    byte ctrl[4] = {0};
+    DW1000Ng::readRegisterRaw(SYS_CTRL, NO_SUB, ctrl, 4);   /* what the chip actually latched */
+
     bool done = false;
     while (esp_timer_get_time() - t0 < 50000) {
         if (DW1000Ng::isTransmitDone()) { done = true; break; }
     }
-    ESP_LOGI(TAG, "  -> %s after %lld us", done ? "TXFRS SEEN, frame went out" : "NO TXFRS", (long long)(esp_timer_get_time() - t0));
-    probe_dump("at end");
+    *dur_us = esp_timer_get_time() - t0;
+
+    if (!done && dump_on_fail) {
+        byte st[5] = {0};
+        DW1000Ng::readRegisterRaw(SYS_STATUS, NO_SUB, st, 5);
+        ESP_LOGW(TAG, "    FAIL  SYS_CTRL read back right after TXSTRT=%02x%02x%02x%02x   SYS_STATUS now=%02x%02x%02x%02x%02x",
+                 ctrl[3], ctrl[2], ctrl[1], ctrl[0], st[4], st[3], st[2], st[1], st[0]);
+    }
     DW1000Ng::forceTRxOff();
-    /* HPDWARN and friends are write-1-to-clear and nobody clears them, so wipe
-       the whole status register: the next probe must start from a clean slate
-       or a leftover bit would be mistaken for a fresh one */
-    byte all[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
-    DW1000Ng::writeRegisterRaw(SYS_STATUS, NO_SUB, all, 5);
-    probe_dump("after clearing status");
-    delay(20);
+    probe_clear_status();
+    return done;
+}
+
+static void probe_burst(const char *label, int n, bool rx_first, bool trxoff_before_tx)
+{
+    int ok = 0, shown = 0;
+    int64_t mn = 1LL << 62, mx = 0, sum = 0;
+    for (int i = 0; i < n; i++) {
+        if (rx_first) {
+            DW1000Ng::startReceive();
+            delay(20);                       /* long enough for RXPTO to fire and RXAUTR to re-arm */
+            if (trxoff_before_tx) DW1000Ng::forceTRxOff();
+        }
+        int64_t d = 0;
+        if (probe_one_tx(&d, shown < 2)) {
+            ok++; sum += d; if (d < mn) mn = d; if (d > mx) mx = d;
+        } else {
+            shown++;
+        }
+        delay(5);
+    }
+    if (ok) {
+        ESP_LOGI(TAG, "  %s: %d/%d ok, TX took min %lld us, max %lld us, avg %lld us",
+                 label, ok, n, (long long)mn, (long long)mx, (long long)(sum / ok));
+    } else {
+        ESP_LOGW(TAG, "  %s: 0/%d ok", label, n);
+    }
 }
 
 static void ranging_tx_probe(void)
 {
-    ESP_LOGW(TAG, "===== TX PROBE (diagnostic build) =====");
-    probe_dump("as left by init");
-    byte all[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
-    DW1000Ng::writeRegisterRaw(SYS_STATUS, NO_SUB, all, 5);
-    probe_tx("1. as configured, immediate TX", false);
-    probe_tx("2. same, but forceTRxOff() first", true);
+    ESP_LOGW(TAG, "===== TX PROBE v2 (diagnostic build) =====");
+    probe_hex("TX_FCTRL",  TX_FCTRL,  NO_SUB, 5);
+    probe_hex("SYS_CFG",   SYS_CFG,   NO_SUB, 4);
+    probe_hex("CHAN_CTRL", CHAN_CTRL, NO_SUB, 4);
+    probe_hex("DX_TIME",   DX_TIME,   NO_SUB, 5);
+    probe_hex("SYS_STATUS", SYS_STATUS, NO_SUB, 5);
+    probe_hex("SYS_CTRL",  SYS_CTRL,  NO_SUB, 4);
 
-    static const device_configuration_t FAST = {
-        false, true, true, true, false,
-        SFDMode::STANDARD_SFD, Channel::CHANNEL_5, DataRate::RATE_850KBPS,
-        PulseFrequency::FREQ_16MHZ, PreambleLength::LEN_256, PreambleCode::CODE_3
-    };
-    DW1000Ng::applyConfiguration(FAST);
-    DW1000Ng::setNetworkId(RTLS_APP_ID);
-    DW1000Ng::setDeviceAddress(ANCHOR_ADDRESS);
-    char msg[128];
-    DW1000Ng::getPrintableDeviceMode(msg);
-    ESP_LOGI(TAG, "  switched to FAST: %s", msg);
-    probe_tx("3. FAST profile, forceTRxOff() first", true);
+    probe_burst("A. immediate TX, receiver off, SPI 20 MHz", 40, false, false);
+    SPIporting::setSPIspeed(SPIClock::SLOW);
+    probe_burst("B. immediate TX, receiver off, SPI 2 MHz ", 40, false, false);
+    SPIporting::setSPIspeed(SPIClock::FAST);
+    probe_burst("C. RX armed 20 ms, then TX, NO trxoff,  20 MHz", 20, true, false);
+    probe_burst("D. RX armed 20 ms, trxoff, then TX,     20 MHz", 20, true, true);
+    SPIporting::setSPIspeed(SPIClock::SLOW);
+    probe_burst("E. RX armed 20 ms, then TX, NO trxoff,   2 MHz", 20, true, false);
+    SPIporting::setSPIspeed(SPIClock::FAST);
 
-    /* back to the configured profile so the rest of the run is representative */
-    DW1000Ng::applyConfiguration(UWB_RADIO_CONFIG);
-    DW1000Ng::setPreambleDetectionTimeout(UWB_PREAMBLE_DETECTION_TIMEOUT);
-    DW1000Ng::setSfdDetectionTimeout(UWB_SFD_DETECTION_TIMEOUT);
-    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(UWB_RECEIVE_FRAME_TIMEOUT_US);
-    DW1000Ng::setNetworkId(RTLS_APP_ID);
-    DW1000Ng::setDeviceAddress(ANCHOR_ADDRESS);
-    ESP_LOGW(TAG, "===== END TX PROBE =====");
+    probe_hex("TX_FCTRL", TX_FCTRL, NO_SUB, 5);
+    ESP_LOGW(TAG, "===== END TX PROBE v2 =====");
 }
 #endif
 
