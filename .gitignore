@@ -10,5 +10,10 @@
 
 */**/fp-info-cache
 *-backups/
+# KiCad leaves a lock file per document while a project is open
+~*.lck
+
+# VSCode Local History
+.history/
 
 .DS_Store
