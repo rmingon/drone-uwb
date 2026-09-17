@@ -1400,7 +1400,9 @@ namespace DW1000Ng {
 	}
 
 	boolean isReceiveTimeout() {
-		_readSystemEventMaskRegister();
+		/* upstream refreshed SYS_MASK here, which does not hold the timeout
+		   bits; it only worked when isReceiveDone() had just run */
+		_readSystemEventStatusRegister();
 		return _isReceiveTimeout();
 	}
 
@@ -1408,6 +1410,11 @@ namespace DW1000Ng {
 		_clearReceiveTimeoutStatus();
 		forceTRxOff();
 		_resetReceiver();
+	}
+
+	void getSystemStatus(byte data[]) {
+		_readSystemEventStatusRegister();
+		memcpy(data, _sysstatus, LEN_SYS_STATUS);
 	}
 
 	void enableDebounceClock() {

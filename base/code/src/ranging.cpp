@@ -50,6 +50,7 @@ static void eui_to_hex(const byte eui[8], char out[RANGING_EUI_HEX_LEN])
     }
 }
 
+#if ANCHOR_IS_MAIN
 /**
  * Short addresses are handed out sequentially and kept for as long as the anchor
  * runs, so a tag keeps the same address across blinks and every anchor in the
@@ -77,6 +78,8 @@ static uint16_t assign_short_address(const byte eui[8])
     s_tags[0].reported = false;
     return s_tags[0].address;
 }
+
+#endif
 
 bool ranging_take_new_tag(ranging_tag_t *out)
 {

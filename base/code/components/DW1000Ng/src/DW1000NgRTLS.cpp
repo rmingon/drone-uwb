@@ -28,6 +28,8 @@
 #include "DW1000NgUtils.hpp"
 #include "DW1000NgTime.hpp"
 #include "DW1000NgRanging.hpp"
+#include "DW1000NgRegisters.hpp"
+#include "esp_log.h"
 
 static byte SEQ_NUMBER = 0;
 
@@ -128,25 +130,55 @@ namespace DW1000NgRTLS {
         return blinkRate;
     }
 
+    /* Upstream spins on the radio's status bits with no upper bound, so a radio
+       that never raises the expected bit freezes the caller for good. Both waits
+       now give up after a wall clock limit far above any legitimate duration and
+       report the raw SYS_STATUS, which says what the radio was actually doing.
+       Rate limited: if this is the steady state it would otherwise flood. */
+    namespace {
+        constexpr uint32_t TX_WAIT_LIMIT_US = 100000;   /* a 2048 preamble frame at 110 kbps is ~4 ms */
+        constexpr uint32_t RX_WAIT_LIMIT_US = 200000;   /* frame wait timeout is 25 ms at most */
+        constexpr uint32_t STALL_LOG_PERIOD_US = 1000000;
+        uint32_t lastStallLogUs = 0;
+
+        void logStall(const char* what, uint32_t waitedUs) {
+            const uint32_t now = micros();
+            if(now - lastStallLogUs < STALL_LOG_PERIOD_US) return;
+            lastStallLogUs = now;
+            byte st[LEN_SYS_STATUS];
+            DW1000Ng::getSystemStatus(st);
+            ESP_LOGW("dw1000ng-rtls", "%s gave up after %lu us, SYS_STATUS=%02x%02x%02x%02x",
+                     what, (unsigned long)waitedUs, st[3], st[2], st[1], st[0]);
+        }
+    }
+
     void waitForTransmission() {
+        const uint32_t start = micros();
         while(!DW1000Ng::isTransmitDone()) {
-            #if defined(ESP8266)
-            yield();
-            #endif
+            if(micros() - start > TX_WAIT_LIMIT_US) {
+                logStall("waitForTransmission", micros() - start);
+                DW1000Ng::forceTRxOff();
+                break;
+            }
         }
         DW1000Ng::clearTransmitStatus();
     }
 
     boolean receiveFrame() {
+        const uint32_t start = micros();
         DW1000Ng::startReceive();
         while(!DW1000Ng::isReceiveDone()) {
             if(DW1000Ng::isReceiveTimeout() ) {
                 DW1000Ng::clearReceiveTimeoutStatus();
                 return false;
             }
-            #if defined(ESP8266)
-            yield();
-            #endif
+            if(micros() - start > RX_WAIT_LIMIT_US) {
+                logStall("receiveFrame", micros() - start);
+                DW1000Ng::forceTRxOff();
+                DW1000Ng::clearReceiveTimeoutStatus();
+                DW1000Ng::clearReceiveStatus();
+                return false;
+            }
         }
         DW1000Ng::clearReceiveStatus();
         return true;

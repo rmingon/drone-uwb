@@ -77,6 +77,14 @@ namespace DW1000Ng {
 	void enableDebounceClock();
 
 	/**
+	Reads SYS_STATUS straight from the chip. Diagnostic: tells what the radio
+	was doing when a wait gave up.
+
+	@param[out] data buffer of LEN_SYS_STATUS bytes, least significant first
+	*/
+	void getSystemStatus(byte data[]);
+
+	/**
 	Enable led blinking feature
 	*/
 	void enableLedBlinking();
