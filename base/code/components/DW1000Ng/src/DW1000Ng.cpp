@@ -1412,6 +1412,14 @@ namespace DW1000Ng {
 		_resetReceiver();
 	}
 
+	void readRegisterRaw(byte reg, uint16_t sub, byte data[], uint16_t n) {
+		_readBytesFromRegister(reg, sub, data, n);
+	}
+
+	void writeRegisterRaw(byte reg, uint16_t sub, byte data[], uint16_t n) {
+		_writeBytesToRegister(reg, sub, data, n);
+	}
+
 	void getSystemStatus(byte data[]) {
 		_readSystemEventStatusRegister();
 		memcpy(data, _sysstatus, LEN_SYS_STATUS);

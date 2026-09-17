@@ -17,6 +17,10 @@
 
 static const char *TAG = "RANGING";
 
+#ifdef RANGING_TX_PROBE
+static void ranging_tx_probe(void);
+#endif
+
 /* Anchors must let blink frames through, they carry no destination address. */
 static frame_filtering_configuration_t ANCHOR_FRAME_FILTER = {
     false,
@@ -205,6 +209,10 @@ void ranging_init(uint16_t antenna_delay)
     DW1000Ng::getPrintableDeviceMode(msg);
     ESP_LOGI(TAG, "Device mode: %s", msg);
 
+#ifdef RANGING_TX_PROBE
+    ranging_tx_probe();
+#endif
+
 #if ANCHOR_IS_MAIN
     ESP_LOGI(TAG, "main anchor %d, hands the tag over to anchor %d", ANCHOR_ADDRESS, ANCHOR_NEXT_ADDRESS);
 #elif ANCHOR_NEXT_ADDRESS
@@ -213,6 +221,89 @@ void ranging_init(uint16_t antenna_delay)
     ESP_LOGI(TAG, "anchor %d, last of the chain", ANCHOR_ADDRESS);
 #endif
 }
+
+#ifdef RANGING_TX_PROBE
+/* ------------------------------------------------------ transmit probe -- */
+/* Diagnostic build only. Fires a frame under three conditions and dumps the
+   chip state each time, so a transmitter that refuses to start can be blamed
+   on the profile, on a missing TRXOFF, or on neither. */
+
+#include <DW1000NgRegisters.hpp>
+
+static void probe_dump(const char *when)
+{
+    byte st[5] = {0}, ctrl[4] = {0}, state[5] = {0};
+    DW1000Ng::readRegisterRaw(SYS_STATUS, NO_SUB, st, 5);
+    DW1000Ng::readRegisterRaw(SYS_CTRL, NO_SUB, ctrl, 4);
+    DW1000Ng::readRegisterRaw(0x19 /* SYS_STATE */, NO_SUB, state, 5);
+    ESP_LOGI(TAG, "  [%s] SYS_STATUS=%02x%02x%02x%02x%02x  SYS_CTRL=%02x%02x%02x%02x  SYS_STATE=%02x%02x%02x%02x%02x",
+             when, st[4], st[3], st[2], st[1], st[0],
+             ctrl[3], ctrl[2], ctrl[1], ctrl[0],
+             state[4], state[3], state[2], state[1], state[0]);
+}
+
+static void probe_tx(const char *label, bool trxoff_first)
+{
+    byte payload[10] = {0x41, 0x88, 0x00, 0x9A, 0x60, 0x02, 0x00, ANCHOR_ADDRESS, 0x00, 0x21};
+    ESP_LOGI(TAG, "PROBE %s", label);
+    probe_dump("before");
+    if (trxoff_first) {
+        DW1000Ng::forceTRxOff();
+        probe_dump("after trxoff");
+    }
+    DW1000Ng::setTransmitData(payload, sizeof(payload));
+    DW1000Ng::startTransmit();
+    probe_dump("just after TXSTRT");
+
+    const int64_t t0 = esp_timer_get_time();
+    bool done = false;
+    while (esp_timer_get_time() - t0 < 50000) {
+        if (DW1000Ng::isTransmitDone()) { done = true; break; }
+    }
+    ESP_LOGI(TAG, "  -> %s after %lld us", done ? "TXFRS SEEN, frame went out" : "NO TXFRS", (long long)(esp_timer_get_time() - t0));
+    probe_dump("at end");
+    DW1000Ng::forceTRxOff();
+    /* HPDWARN and friends are write-1-to-clear and nobody clears them, so wipe
+       the whole status register: the next probe must start from a clean slate
+       or a leftover bit would be mistaken for a fresh one */
+    byte all[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
+    DW1000Ng::writeRegisterRaw(SYS_STATUS, NO_SUB, all, 5);
+    probe_dump("after clearing status");
+    delay(20);
+}
+
+static void ranging_tx_probe(void)
+{
+    ESP_LOGW(TAG, "===== TX PROBE (diagnostic build) =====");
+    probe_dump("as left by init");
+    byte all[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
+    DW1000Ng::writeRegisterRaw(SYS_STATUS, NO_SUB, all, 5);
+    probe_tx("1. as configured, immediate TX", false);
+    probe_tx("2. same, but forceTRxOff() first", true);
+
+    static const device_configuration_t FAST = {
+        false, true, true, true, false,
+        SFDMode::STANDARD_SFD, Channel::CHANNEL_5, DataRate::RATE_850KBPS,
+        PulseFrequency::FREQ_16MHZ, PreambleLength::LEN_256, PreambleCode::CODE_3
+    };
+    DW1000Ng::applyConfiguration(FAST);
+    DW1000Ng::setNetworkId(RTLS_APP_ID);
+    DW1000Ng::setDeviceAddress(ANCHOR_ADDRESS);
+    char msg[128];
+    DW1000Ng::getPrintableDeviceMode(msg);
+    ESP_LOGI(TAG, "  switched to FAST: %s", msg);
+    probe_tx("3. FAST profile, forceTRxOff() first", true);
+
+    /* back to the configured profile so the rest of the run is representative */
+    DW1000Ng::applyConfiguration(UWB_RADIO_CONFIG);
+    DW1000Ng::setPreambleDetectionTimeout(UWB_PREAMBLE_DETECTION_TIMEOUT);
+    DW1000Ng::setSfdDetectionTimeout(UWB_SFD_DETECTION_TIMEOUT);
+    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(UWB_RECEIVE_FRAME_TIMEOUT_US);
+    DW1000Ng::setNetworkId(RTLS_APP_ID);
+    DW1000Ng::setDeviceAddress(ANCHOR_ADDRESS);
+    ESP_LOGW(TAG, "===== END TX PROBE =====");
+}
+#endif
 
 /* ---------------------------------------------------------- self survey -- */
 

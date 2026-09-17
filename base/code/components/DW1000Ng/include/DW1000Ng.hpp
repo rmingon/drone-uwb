@@ -85,6 +85,15 @@ namespace DW1000Ng {
 	void getSystemStatus(byte data[]);
 
 	/**
+	Raw register read, for diagnostics only. `reg` and `sub` are the constants in
+	DW1000NgRegisters.hpp (use NO_SUB when the register has no sub-address).
+	*/
+	void readRegisterRaw(byte reg, uint16_t sub, byte data[], uint16_t n);
+
+	/** Raw register write, diagnostics only. Same addressing as readRegisterRaw. */
+	void writeRegisterRaw(byte reg, uint16_t sub, byte data[], uint16_t n);
+
+	/**
 	Enable led blinking feature
 	*/
 	void enableLedBlinking();
