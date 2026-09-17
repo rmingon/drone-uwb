@@ -84,6 +84,9 @@ namespace DW1000Ng {
 	*/
 	void getSystemStatus(byte data[]);
 
+	/** True when the last startTransmit() was a delayed one. Diagnostics. */
+	boolean wasLastTransmitDelayed();
+
 	/**
 	Raw register read, for diagnostics only. `reg` and `sub` are the constants in
 	DW1000NgRegisters.hpp (use NO_SUB when the register has no sub-address).

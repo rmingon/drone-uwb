@@ -94,7 +94,11 @@ static const device_configuration_t UWB_RADIO_CONFIG = {
 
 #endif
 
-/* How long the tag waits before sending the final message of the exchange. It
-   is bounded by how fast the tag can write the frame over SPI, not by the data
-   rate, so it is the same on both profiles. Raise it if exchanges fail. */
-#define UWB_FINAL_MESSAGE_DELAY_US 1500
+/* How long the tag waits before sending the final message of the exchange.
+   It has to cover the register writes that programme the delayed transmit: the
+   frame must reach the chip before the instant written inside it, or the
+   transmitter refuses with HPDWARN and the exchange is lost. 1500 us was not
+   enough on this SPI layer, where every transaction costs tens of
+   microseconds. The responder waits for this frame with the full receive
+   timeout, so being generous here costs nothing but airtime. */
+#define UWB_FINAL_MESSAGE_DELAY_US 3000

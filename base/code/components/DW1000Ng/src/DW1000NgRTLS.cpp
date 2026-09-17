@@ -75,28 +75,43 @@ namespace DW1000NgRTLS {
     }
 
     void transmitFinalMessage(byte anchor_address[], uint16_t reply_delay, uint64_t timePollSent, uint64_t timeResponseToPollReceived) {
-        /* Calculation of future time */
-        byte futureTimeBytes[LENGTH_TIMESTAMP];
-
-	    uint64_t timeFinalMessageSent = DW1000Ng::getSystemTimestamp();
-	    timeFinalMessageSent += DW1000NgTime::microsecondsToUWBTime(reply_delay);
-        DW1000NgUtils::writeValueToBytes(futureTimeBytes, timeFinalMessageSent, LENGTH_TIMESTAMP);
-        DW1000Ng::setDelayedTRX(futureTimeBytes);
-        timeFinalMessageSent += DW1000Ng::getTxAntennaDelay();
-
-        byte finalMessage[] = {DATA, SHORT_SRC_AND_DEST, SEQ_NUMBER++, 0,0, 0,0, 0,0, RANGING_TAG_FINAL_RESPONSE_EMBEDDED, 
+        /* Everything the chip has to be asked for goes first. What follows the
+           clock read is a race: the frame has to reach the chip before the
+           instant written into it, or the transmitter refuses with HPDWARN and
+           the whole exchange is lost. Upstream read the clock first and then did
+           two register reads and three writes inside that window, on a bus where
+           every transaction costs tens of microseconds. */
+        byte finalMessage[] = {DATA, SHORT_SRC_AND_DEST, SEQ_NUMBER++, 0,0, 0,0, 0,0, RANGING_TAG_FINAL_RESPONSE_EMBEDDED,
             0,0,0,0,0,0,0,0,0,0,0,0
         };
 
         DW1000Ng::getNetworkId(&finalMessage[3]);
         memcpy(&finalMessage[5], anchor_address, 2);
         DW1000Ng::getDeviceAddress(&finalMessage[7]);
-
         DW1000NgUtils::writeValueToBytes(finalMessage + 10, (uint32_t) timePollSent, 4);
         DW1000NgUtils::writeValueToBytes(finalMessage + 14, (uint32_t) timeResponseToPollReceived, 4);
-        DW1000NgUtils::writeValueToBytes(finalMessage + 18, (uint32_t) timeFinalMessageSent, 4);
+
+        const uint16_t antennaDelay = DW1000Ng::getTxAntennaDelay();
+        const uint32_t windowStart = micros();
+
+        /* ---- the window opens here ---- */
+        byte futureTimeBytes[LENGTH_TIMESTAMP];
+        uint64_t timeFinalMessageSent = DW1000Ng::getSystemTimestamp();
+        timeFinalMessageSent += DW1000NgTime::microsecondsToUWBTime(reply_delay);
+        DW1000NgUtils::writeValueToBytes(futureTimeBytes, timeFinalMessageSent, LENGTH_TIMESTAMP);
+        DW1000Ng::setDelayedTRX(futureTimeBytes);
+
+        DW1000NgUtils::writeValueToBytes(finalMessage + 18, (uint32_t)(timeFinalMessageSent + antennaDelay), 4);
         DW1000Ng::setTransmitData(finalMessage, sizeof(finalMessage));
         DW1000Ng::startTransmit(TransmitMode::DELAYED);
+        /* ---- and closes here ---- */
+
+        const uint32_t window = micros() - windowStart;
+        if(window > (reply_delay / 2)) {
+            /* more than half the budget spent: the next one may not make it */
+            ESP_LOGW("dw1000ng-rtls", "delayed TX setup took %lu us of a %u us budget",
+                     (unsigned long)window, (unsigned)reply_delay);
+        }
     }
 
     void transmitRangingConfirm(byte tag_short_address[], byte next_anchor[]) {
@@ -156,7 +171,9 @@ namespace DW1000NgRTLS {
         const uint32_t start = micros();
         while(!DW1000Ng::isTransmitDone()) {
             if(micros() - start > TX_WAIT_LIMIT_US) {
-                logStall("waitForTransmission", micros() - start);
+                logStall(DW1000Ng::wasLastTransmitDelayed() ? "waitForTransmission(delayed)"
+                                                            : "waitForTransmission(immediate)",
+                         micros() - start);
                 DW1000Ng::forceTRxOff();
                 break;
             }

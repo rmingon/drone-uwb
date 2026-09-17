@@ -103,6 +103,7 @@ namespace DW1000Ng {
 		boolean     	_autoTXPower = true;
 		boolean     	_autoTCPGDelay = true;
 		boolean 		_wait4resp = false;
+		boolean 		_lastTransmitDelayed = false;
 		uint16_t		_antennaTxDelay = 0;
 		uint16_t		_antennaRxDelay = 0;
 
@@ -1420,6 +1421,10 @@ namespace DW1000Ng {
 		_writeBytesToRegister(reg, sub, data, n);
 	}
 
+	boolean wasLastTransmitDelayed() {
+		return _lastTransmitDelayed;
+	}
+
 	void getSystemStatus(byte data[]) {
 		_readSystemEventStatusRegister();
 		memcpy(data, _sysstatus, LEN_SYS_STATUS);
@@ -1794,6 +1799,8 @@ namespace DW1000Ng {
 		byte allStatus[LEN_SYS_STATUS + LEN_SYS_STATUS_SUB];
 		memset(allStatus, 0xFF, sizeof(allStatus));
 		_writeBytesToRegister(SYS_STATUS, NO_SUB, allStatus, sizeof(allStatus));
+
+		_lastTransmitDelayed = (mode == TransmitMode::DELAYED);
 
 		memset(_sysctrl, 0, LEN_SYS_CTRL);
 		DW1000NgUtils::setBit(_sysctrl, LEN_SYS_CTRL, SFCST_BIT, !_frameCheck);

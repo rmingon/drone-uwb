@@ -28,6 +28,13 @@ Two fixes were also made to the driver itself:
   did, and every poll sent from the receive loop was dropped. Measured on
   hardware with the `RANGING_TX_PROBE` build: 0/20 frames out without, 20/20
   with.
+- `transmitFinalMessage()` read the chip clock and then did two register reads
+  and three writes before starting the transmit. The frame has to reach the
+  chip before the instant written inside it, so on a bus where a transaction
+  costs tens of microseconds that window overran the 1500 us budget and the
+  transmitter refused with HPDWARN, losing the exchange. Everything that does
+  not depend on the clock is now read first, and the remaining window is
+  measured and warned about when it exceeds half the budget.
 - `isReceiveTimeout()` refreshed SYS_MASK instead of SYS_STATUS.
 - `receiveFrame()` and `waitForTransmission()` give up after a wall clock
   limit and log the raw SYS_STATUS, instead of spinning forever on a radio
