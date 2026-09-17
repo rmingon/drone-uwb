@@ -53,3 +53,26 @@ describe("anchor network", () => {
     expect(getAnchors(Date.now() + ANCHOR_TIMEOUT_MS + 1)).toHaveLength(0);
   });
 });
+
+describe("anchor liveness", () => {
+  beforeEach(() => reset());
+
+  test("a re-announcement keeps a quiet anchor alive", () => {
+    /* An anchor with nothing in range never reports a measurement, so the
+       heartbeat is the only thing standing between it and the timeout. */
+    const start = Date.now();
+    registerAnchor({ id: "a1", ip: "10.0.0.1", address: 1, main: true }, start);
+
+    const almostStale = start + ANCHOR_TIMEOUT_MS - 1;
+    expect(getAnchors(almostStale)).toHaveLength(1);
+
+    registerAnchor({ id: "a1", ip: "10.0.0.1", address: 1, main: true }, almostStale);
+    expect(getAnchors(almostStale + ANCHOR_TIMEOUT_MS - 1)).toHaveLength(1);
+  });
+
+  test("silence still drops it", () => {
+    const start = Date.now();
+    registerAnchor({ id: "a1", ip: "10.0.0.1", address: 1, main: true }, start);
+    expect(getAnchors(start + ANCHOR_TIMEOUT_MS + 1)).toHaveLength(0);
+  });
+});

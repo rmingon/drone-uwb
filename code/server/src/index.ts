@@ -85,12 +85,24 @@ const drones = new Map<string, Drone>()
 /** EUI reported by the anchors -> the drone that announced it */
 const dronesByEui = new Map<string, Drone>()
 
+/* Anchors re-announce on a timer, so this fires every few seconds per anchor.
+   Refresh the existing one rather than replacing it, and only log the first
+   sighting. */
 $anchorConnection.subscribe(({uniq, ip, data}) => {
   const address = data?.address ?? 0
   const main = data?.main ?? false
-  anchors.set(uniq, new Anchor(uniq, ip, address, main))
+  const known = anchors.get(uniq)
+
+  if (known) {
+    known.ip = ip
+    known.address = address
+    known.main = main
+  } else {
+    anchors.set(uniq, new Anchor(uniq, ip, address, main))
+    console.log(`anchor ${uniq} is address ${address}${main ? " (main)" : ""}, ${anchors.size} known`)
+  }
+
   registerAnchor({id: uniq, ip, address, main})
-  console.log(`anchor ${uniq} is address ${address}${main ? " (main)" : ""}, ${anchors.size} known`)
 })
 
 $anchorTag.subscribe(({uniq, data}) => {
