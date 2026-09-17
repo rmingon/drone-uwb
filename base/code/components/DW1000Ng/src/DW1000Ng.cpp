@@ -1782,6 +1782,19 @@ namespace DW1000Ng {
 	}
 
 	void startTransmit(TransmitMode mode) {
+		/* The DW1000 silently ignores TXSTRT while the receiver is armed, and
+		   with RXAUTR set the receiver re-arms itself after every timeout, so in
+		   a ranging loop it is armed nearly all the time. Decawave's own driver
+		   issues TRXOFF before every transmit; upstream never did, and every poll
+		   sent from the receive loop was dropped. Measured on hardware with the
+		   RANGING_TX_PROBE build: 0/20 frames out without this, 20/20 with. */
+		forceTRxOff();
+		/* Status bits are write-1-to-clear and nothing else clears HPDWARN. A
+		   transmit starts a fresh operation, every earlier event is consumed. */
+		byte allStatus[LEN_SYS_STATUS + LEN_SYS_STATUS_SUB];
+		memset(allStatus, 0xFF, sizeof(allStatus));
+		_writeBytesToRegister(SYS_STATUS, NO_SUB, allStatus, sizeof(allStatus));
+
 		memset(_sysctrl, 0, LEN_SYS_CTRL);
 		DW1000NgUtils::setBit(_sysctrl, LEN_SYS_CTRL, SFCST_BIT, !_frameCheck);
 		if(mode == TransmitMode::DELAYED)

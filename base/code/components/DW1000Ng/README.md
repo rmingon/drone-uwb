@@ -21,6 +21,17 @@ Two fixes were also made to the driver itself:
   tell which tag a measurement belongs to. Upstream returns the range alone.
 - `anchorRangeAccept()` left its result uninitialized, so a frame that was
   neither a poll nor a final response returned garbage in `.success`.
+- `startTransmit()` now issues TRXOFF and clears SYS_STATUS before TXSTRT.
+  The DW1000 ignores TXSTRT while the receiver is armed, and with RXAUTR the
+  receiver re-arms itself after every timeout, so in a ranging loop it is
+  armed nearly all the time. Decawave's own driver does this; upstream never
+  did, and every poll sent from the receive loop was dropped. Measured on
+  hardware with the `RANGING_TX_PROBE` build: 0/20 frames out without, 20/20
+  with.
+- `isReceiveTimeout()` refreshed SYS_MASK instead of SYS_STATUS.
+- `receiveFrame()` and `waitForTransmission()` give up after a wall clock
+  limit and log the raw SYS_STATUS, instead of spinning forever on a radio
+  that never raises the expected bit.
 
 Two behavioural notes:
 
