@@ -5,6 +5,7 @@
 #include "cJSON.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/netdb.h"
@@ -132,6 +133,28 @@ static void storeAntennaDelay(uint16_t antenna_delay) {
 
 /* -------------------------------------------------------------- reporting -- */
 
+/**
+ * Tells the server this anchor exists. Sent on a timer rather than only at boot:
+ * an anchor with no tag in range never reports a measurement, and without this
+ * the server would age it out and the interface would lose it.
+ */
+static void announce() {
+    cJSON *hello = cJSON_CreateObject();
+    cJSON_AddNumberToObject(hello, "address", ANCHOR_ADDRESS);
+    cJSON_AddBoolToObject(hello, "main", ANCHOR_IS_MAIN);
+    sendDataToServer("anchor", hello);
+}
+
+static void announceIfDue() {
+    static int64_t next_us = 0;
+    const int64_t now = esp_timer_get_time();
+    if (now < next_us) {
+        return;
+    }
+    next_us = now + (int64_t)ANCHOR_HEARTBEAT_MS * 1000;
+    announce();
+}
+
 static void reportNewTags() {
     ranging_tag_t tag;
     while (ranging_take_new_tag(&tag)) {
@@ -175,10 +198,7 @@ static void setup() {
 
     openSocket();
 
-    cJSON *hello = cJSON_CreateObject();
-    cJSON_AddNumberToObject(hello, "address", ANCHOR_ADDRESS);
-    cJSON_AddBoolToObject(hello, "main", ANCHOR_IS_MAIN);
-    sendDataToServer("anchor", hello);
+    announceIfDue();
 
     ESP_LOGI(TAG, "### DW1000Ng TWR anchor ###");
     ranging_init(loadAntennaDelay());
@@ -222,6 +242,7 @@ static void handleCommand() {
 
 static void loop() {
     handleCommand();
+    announceIfDue();
     reportNewTags();
 
     ranging_measure_t measure;

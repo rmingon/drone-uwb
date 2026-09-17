@@ -5,12 +5,12 @@
  * Board and network settings for this anchor.
  */
 
-#define SSID     "ESP-TEST"
-#define PASSWORD "123456789"
+#define SSID     "NETGEAR41"
+#define PASSWORD "royalgiant308"
 
 /* Host running code/server. A name is resolved through DNS, an IPv4 literal
    such as "192.168.1.20" works too. */
-#define SERVER_HOST_NAME "esp_server"
+#define SERVER_HOST_NAME "192.168.1.107"
 
 /* The anchor both sends to and listens on this port; code/server/src/index.ts
    binds 7051 and replies to the anchor on the same port. */
@@ -28,9 +28,9 @@
  *
  *   anchor 1 (main) -> anchor 2 -> anchor 3 -> back to blink
  */
-#define ANCHOR_ADDRESS      1
-#define ANCHOR_IS_MAIN      1
-#define ANCHOR_NEXT_ADDRESS 2
+#define ANCHOR_ADDRESS      3
+#define ANCHOR_IS_MAIN      0
+#define ANCHOR_NEXT_ADDRESS 0
 
 /* How often a tag restarts the cycle, in ms. Sent by the last anchor. */
 #define TAG_BLINK_RATE_MS 200
@@ -46,6 +46,12 @@
 
 /* One full round over ANCHOR_PEERS takes this long. */
 #define ANCHOR_SURVEY_PERIOD_MS 5000
+
+/* The server drops an anchor it has not heard from for a while, and an anchor
+ * with nothing in range produces no measurements at all. Re-announcing on this
+ * period keeps a quiet anchor visible, and brings it back by itself after a
+ * server restart. */
+#define ANCHOR_HEARTBEAT_MS 5000
 
 /* Tags tracked at once, and the first short address handed out. */
 #define RANGING_MAX_TAGS          4

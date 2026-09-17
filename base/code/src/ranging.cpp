@@ -224,15 +224,25 @@ static int64_t s_next_survey_us = 0;
  */
 static void survey_next_peer(void)
 {
-    const uint16_t peer = s_peers[s_next_peer];
-    s_next_peer = (s_next_peer + 1) % s_peer_count;
+    /* The peer list gets copied from board to board, so tolerate this anchor's
+       own address being left in it. Talking to yourself costs a full receive
+       timeout and can never succeed. */
+    for (size_t tried = 0; tried < s_peer_count; tried++) {
+        const uint16_t peer = s_peers[s_next_peer];
+        s_next_peer = (s_next_peer + 1) % s_peer_count;
 
-    const RangeResult result = DW1000NgRTLS::tagRangeSingle(peer, UWB_FINAL_MESSAGE_DELAY_US);
-    if (!result.success) {
-        ESP_LOGD(TAG, "anchor %u did not answer the survey", peer);
+        if (peer == ANCHOR_ADDRESS) {
+            continue;
+        }
+
+        const RangeResult result = DW1000NgRTLS::tagRangeSingle(peer, UWB_FINAL_MESSAGE_DELAY_US);
+        if (!result.success) {
+            ESP_LOGD(TAG, "anchor %u did not answer the survey", peer);
+        }
+        /* result.next points further down the chain; ignore it, the peer list
+           says who to talk to. */
+        return;
     }
-    /* result.next points further down the chain; ignore it, the peer list says
-       who to talk to. */
 }
 
 static bool survey_due(void)
