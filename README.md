@@ -10,7 +10,7 @@ ranging between them.
 [![ESP-IDF](https://img.shields.io/badge/anchors-ESP--IDF%206.0-e7352c?style=flat-square)](base/code)
 [![Arduino](https://img.shields.io/badge/drone-Arduino%20ESP32-00979d?style=flat-square)](code/drone)
 [![Bun](https://img.shields.io/badge/server-Bun%20%2B%20RxJS-fbf0df?style=flat-square)](code/server)
-[![Vue](https://img.shields.io/badge/front-Vue%20%2B%20TresJS-42b883?style=flat-square)](code/front)
+[![Vue](https://img.shields.io/badge/front-Vue%20%2B%20three.js-42b883?style=flat-square)](code/front)
 [![KiCad](https://img.shields.io/badge/hardware-KiCad-314cb0?style=flat-square)](drone_with_esc)
 
 ### Demos
@@ -91,7 +91,7 @@ above is part of the answer rather than a measurement.
 | [`base/`](base) | Anchor board, with and without battery (KiCad) |
 | [`code/drone`](code/drone) | Drone firmware, Arduino. Flight control, plus the UWB tag on its own task. |
 | [`code/server`](code/server) | Bun server. Collects distances, solves the layout and the drone positions. |
-| [`code/front`](code/front) | Web interface, Vue and TresJS 3D view |
+| [`code/front`](code/front) | Web interface, Vue and three.js: plan and 3D view |
 | [`drone_with_esc`](drone_with_esc) | Drone board with 30 A ESCs (KiCad) |
 | [`drone`](drone) | Drone board with integrated drivers (KiCad) |
 | [`drone_2s`](drone_2s) | Drone board for a 2S battery (KiCad) |
@@ -137,11 +137,30 @@ cd code/server && bun install && bun run src/index.ts
 cd code/front  && bun install && bun run dev
 ```
 
-The interface shows the anchors, the distances they measure between themselves
-and the drones, in 3D. With no hardware running, open it with `?demo=1` to see
-it against generated data.
+The interface draws the installation as a plan on graph paper: the anchors, the
+distances they measure between themselves, and the drones with the trail of
+their last ten seconds. The same readings sit next to it as tables, each with
+its spread. With no hardware running, open it with `?demo=1` to see it against
+generated data, which is what the captures below show.
 
-![Interface](docs/interface.png)
+![Plan view](docs/interface.png)
+
+A dashed line, "blocked" in the table, is a distance measured without a clear
+line of sight, here between A3 and the drone.
+
+**Range circles** draw where each distance alone says the drone can be. With
+good distances the circles cross at the drone, with a biased one they miss each
+other, which makes it the quickest way to spot a bad anchor. `?circles` opens
+with them on.
+
+![Range circles](docs/interface-circles.png)
+
+**3D** turns the same drawing around, with a dotted vertical for the height of
+each anchor and drone above the floor. `?view=3d` opens on it.
+
+![3D view](docs/interface-3d.png)
+
+What every stroke means is listed in [`code/front/README.md`](code/front/README.md).
 
 ---
 
@@ -249,7 +268,7 @@ to a drone.
 | Anchor self survey | builds, not yet flown |
 | Distance collection on the server | working, covered by tests |
 | Anchor layout and drone position | working, covered by tests |
-| Web interface | working, 3D view of anchors, distances and drones |
+| Web interface | working, plan and 3D view of anchors, distances and drones |
 | Autonomous flight | the goal |
 
 ---
