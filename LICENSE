@@ -1,0 +1,15 @@
+drone-uwb is dual-licensed by content type.
+
+Hardware (KiCad schematics, PCB layouts, 3D and fabrication files in
+base/, drone/, drone_2s/, drone_with_esc/):
+  CERN Open Hardware Licence Version 2 - Strongly Reciprocal (CERN-OHL-S-2.0)
+  See LICENSE-HARDWARE.
+
+Software (firmware, server and web interface in base/code/, code/, esp-idf/):
+  MIT License. See LICENSE-SOFTWARE.
+
+Third-party code keeps its own licence. In particular the DW1000 driver in
+base/code/components/DW1000Ng is a port of F-Army/arduino-dw1000-ng (MIT),
+see base/code/components/DW1000Ng/LICENSE.md.
+
+SPDX-License-Identifier: CERN-OHL-S-2.0 AND MIT
