@@ -39,7 +39,7 @@ namespace SPIporting {
 
 	namespace {
 
-		constexpr uint32_t EspSPImaximumSpeed = 20000000; //20MHz
+		constexpr uint32_t EspSPImaximumSpeed = DW1000NG_SPI_FAST_HZ;
 		constexpr uint32_t SPIminimumSpeed = 2000000; //2MHz
 
 		/* The largest single burst the driver asks for is the 1024 byte receive
@@ -92,7 +92,7 @@ namespace SPIporting {
 		spi_device_handle_t _addDevice(uint32_t clockSpeedHz) {
 			spi_device_interface_config_t devcfg = {};
 			devcfg.clock_speed_hz = clockSpeedHz;
-			devcfg.mode = 0;                 // CPOL = 0, CPHA = 0
+			devcfg.mode = DW1000NG_SPI_MODE;
 			devcfg.spics_io_num = -1;        // chip select is driven by hand, see _openSPI
 			devcfg.queue_size = 1;
 			spi_device_handle_t device = nullptr;
@@ -145,6 +145,11 @@ namespace SPIporting {
 		(void)irq; /* the interrupt line is wired up by DW1000Ng::initialize() */
 		pinMode(slaveSelectPIN, OUTPUT);
 		digitalWrite(slaveSelectPIN, HIGH);
+#if DW1000NG_SPI_MODE >= 2
+		ESP_ERROR_CHECK(spi_device_acquire_bus(_currentSPI, portMAX_DELAY));
+		_transfer(nullptr, nullptr, 1);
+		spi_device_release_bus(_currentSPI);
+#endif
 	}
 
 	void writeToSPI(uint8_t slaveSelectPIN, uint8_t headerLen, byte header[], uint16_t dataLen, byte data[]) {

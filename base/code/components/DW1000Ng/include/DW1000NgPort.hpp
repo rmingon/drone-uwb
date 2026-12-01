@@ -43,6 +43,14 @@
 #define DW1000NG_PIN_MOSI 23
 #endif
 
+#ifndef DW1000NG_SPI_MODE
+#define DW1000NG_SPI_MODE 0
+#endif
+
+#ifndef DW1000NG_SPI_FAST_HZ
+#define DW1000NG_SPI_FAST_HZ 20000000
+#endif
+
 /* ------------------------------------------------------- Arduino aliases -- */
 
 typedef uint8_t byte;
