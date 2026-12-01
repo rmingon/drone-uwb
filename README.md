@@ -339,3 +339,10 @@ looks solid and the grill holes are perfect.
 The DW1000 driver is a port of
 [F-Army/arduino-dw1000-ng](https://github.com/F-Army/arduino-dw1000-ng) (MIT),
 vendored in [`base/code/components/DW1000Ng`](base/code/components/DW1000Ng).
+
+## License
+
+- **Hardware** (KiCad boards): [CERN-OHL-S v2](LICENSE-HARDWARE)
+- **Software** (firmware, server, web interface): [MIT](LICENSE-SOFTWARE)
+
+Third-party code keeps its own licence (see [LICENSE](LICENSE)).
