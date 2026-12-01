@@ -8,6 +8,7 @@
 import { reactive, shallowReadonly } from "vue";
 import type { Snapshot } from "../types";
 import { demoSnapshot } from "./demo";
+import { observe, type Point } from "./history";
 
 const RECONNECT_MS = 2000;
 
@@ -22,8 +23,18 @@ const state = reactive({
   /** true when showing generated data because the query string asked for it */
   demo: false,
   snapshot: null as Snapshot | null,
+  /** how much each reading has wandered lately, see history.ts */
+  spread: new Map<string, number>(),
+  trails: new Map<string, Point[]>(),
   lastError: "",
 });
+
+const accept = (snapshot: Snapshot) => {
+  const { spread, trails } = observe(snapshot);
+  state.snapshot = snapshot;
+  state.spread = spread;
+  state.trails = trails;
+};
 
 let socket: WebSocket | null = null;
 let retry: ReturnType<typeof setTimeout> | null = null;
@@ -45,7 +56,7 @@ const connect = () => {
   socket.onmessage = (event) => {
     try {
       const message = JSON.parse(event.data) as Snapshot;
-      if (message.type === "state") state.snapshot = message;
+      if (message.type === "state") accept(message);
     } catch {
       // a malformed frame is not worth tearing the view down for
     }
@@ -75,9 +86,7 @@ export const startNetworkState = () => {
   if (new URLSearchParams(location.search).has("demo")) {
     state.demo = true;
     state.connected = true;
-    setInterval(() => {
-      state.snapshot = demoSnapshot();
-    }, 100);
+    setInterval(() => accept(demoSnapshot()), 100);
     return;
   }
   connect();
