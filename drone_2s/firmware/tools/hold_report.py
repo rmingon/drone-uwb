@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import json
+import math
 import os
 import sys
 
@@ -13,6 +14,14 @@ SETTLED_FROM_S = 0.5
 SECOND_S = 1.0
 GROWING_FACTOR = 1.5
 AXES = ("roll", "pitch", "yaw")
+FREE = 0x10
+SETTLE = 0x20
+ATT_STEP_S = 0.5
+STILL_DPS = 3.0
+STILL_G = 0.05
+STILL_S = 0.3
+SMOOTH_BLOCKS = 10
+TRIED_GAINS = (0.0, 0.1, 0.3, 0.5, 1.0, 2.0)
 
 
 def rms(values):
@@ -125,10 +134,174 @@ def report(recording, out=sys.stdout):
     return result
 
 
+def up_from(roll_deg, pitch_deg):
+    up = [-math.tan(math.radians(pitch_deg)), math.tan(math.radians(roll_deg)), 1.0]
+    norm = math.sqrt(sum(v * v for v in up))
+    return [v / norm for v in up]
+
+
+def up_angles(up):
+    return math.degrees(math.atan2(up[1], up[2])), -math.degrees(math.atan2(up[0], up[2]))
+
+
+def up_turn(up, rate_dps, dt):
+    w = [math.radians(v) * dt for v in rate_dps]
+    turned = [up[0] + up[1] * w[2] - up[2] * w[1], up[1] + up[2] * w[0] - up[0] * w[2],
+              up[2] + up[0] * w[1] - up[1] * w[0]]
+    norm = math.sqrt(sum(v * v for v in turned))
+    return [v / norm for v in turned]
+
+
+def attitude(recording, flight_gain=None):
+    rows = recording.get("attitude_samples") or []
+    if not rows:
+        return []
+    samples = recording["samples"]
+    every = recording["attitude_every"]
+    dt = 1.0 / recording["rate_hz"]
+    scale = recording["units_per_dps"]
+    bias = recording["bias"]
+    hop = recording.get("kind") == "hop"
+    if flight_gain is None:
+        flight_gain = recording["flight_gain"]
+    up = up_from(*recording["stand"])
+    dead = list(up)
+    weight = recording.get("weight_g", 1.0)
+    recent = []
+    out = []
+    for block, row in enumerate(rows):
+        indexes = range(block * every, min(len(samples), (block + 1) * every))
+        if not indexes:
+            break
+        moving = 0.0
+        for i in indexes:
+            rate = [samples[i][axis] / scale - bias[axis] for axis in range(3)]
+            moving = max(moving, max(abs(v) for v in rate))
+            up = up_turn(up, rate, dt)
+            dead = up_turn(dead, rate, dt)
+        phase = samples[indexes[-1]][3]
+        if not hop:
+            gain = flight_gain
+        elif phase & SETTLE:
+            gain = 0.0
+        elif phase & FREE:
+            gain = flight_gain
+        else:
+            gain = recording["ground_gain"]
+        accel = [value / recording["units_per_g"] for value in row[:3]]
+        norm = math.sqrt(sum(v * v for v in accel)) / weight
+        recent = (recent + [accel])[-SMOOTH_BLOCKS:]
+        smooth = [sum(a[axis] for a in recent) / len(recent) for axis in range(3)]
+        if norm > 0 and abs(norm - 1.0) <= recording["accel_band_g"]:
+            blend = gain * every * dt
+            pulled = [u + blend * (a / norm - u) for u, a in zip(up, accel)]
+            length = math.sqrt(sum(v * v for v in pulled))
+            up = [v / length for v in pulled]
+        out.append({
+            "t": (block + 1) * every * dt,
+            "phase": phase,
+            "moving": moving,
+            "norm": norm,
+            "accel": up_angles(smooth) if norm > 0 else None,
+            "fused": up_angles(up),
+            "dead": up_angles(dead),
+            "firmware": (row[3] / recording["units_per_deg"], row[4] / recording["units_per_deg"]),
+        })
+    return out
+
+
+def pair(values):
+    return "    -     -" if values is None else f"{values[0]:+5.1f} {values[1]:+5.1f}"
+
+
+def off(a, b):
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+
+
+def report_att(recording, out=sys.stdout):
+    if recording.get("kind") != "att":
+        raise ValueError("not a recording of the att test")
+    rows = attitude(recording)
+    if not rows:
+        raise ValueError("nothing recorded")
+    block_s = rows[0]["t"]
+    print(f"the accelerometer reads {recording.get('weight_g', 1.0):.2f} g at rest; the weight column is against "
+          "that", file=out)
+    print(f"att: {rows[-1]['t']:.1f} s by hand, the accelerometer pulling at {recording['flight_gain']:.2f} /s, "
+          f"started at roll {recording['stand'][0]:+.1f} pitch {recording['stand'][1]:+.1f} deg, "
+          f"{recording['late']} late wake-ups", file=out)
+    print("angles from level, degrees (roll pitch):", file=out)
+    print("   time   accelerometer   gyro with it    gyro alone     weight   turning (deg/s)", file=out)
+    step = max(1, round(ATT_STEP_S / block_s))
+    for row in rows[step - 1::step]:
+        print(f"  {row['t']:5.2f}    {pair(row['accel'])}    {pair(row['firmware'])}   {pair(row['dead'])}"
+              f"       {row['norm']:5.2f}          {row['moving']:6.1f}", file=out)
+    replay = max(off(row["fused"], row["firmware"]) for row in rows)
+    print(f"the drone's own figure and its replay here agree within {replay:.2f} deg", file=out)
+    need = max(1, round(STILL_S / block_s))
+    still = [row for index, row in enumerate(rows)
+             if index + 1 >= need and row["accel"] is not None
+             and all(r["moving"] < STILL_DPS and abs(r["norm"] - 1.0) < STILL_G for r in rows[index + 1 - need:index + 1])]
+    result = {"replay_deg": replay, "still": len(still)}
+    if still:
+        result["fused_deg"] = max(off(row["firmware"], row["accel"]) for row in still)
+        result["dead_deg"] = max(off(row["dead"], row["accel"]) for row in still)
+        result["end_fused_deg"] = off(still[-1]["firmware"], still[-1]["accel"])
+        result["end_dead_deg"] = off(still[-1]["dead"], still[-1]["accel"])
+        print(f"held still for {len(still) * block_s:.1f} s in all: there the accelerometer is right, and the gyro "
+              f"with it is off by {result['fused_deg']:.1f} deg at most ({result['end_fused_deg']:.1f} the last "
+              f"time), the gyro alone by {result['dead_deg']:.1f} at most ({result['end_dead_deg']:.1f} the last "
+              f"time)", file=out)
+    else:
+        print("never held still long enough to compare with the accelerometer", file=out)
+    return result
+
+
+def report_attitude_of_hop(recording, out):
+    rows = attitude(recording)
+    if not rows:
+        return {}
+    block_s = rows[0]["t"]
+    print("angles from level, degrees (roll pitch):", file=out)
+    print("   time   accelerometer   gyro with it    gyro alone     weight", file=out)
+    step = max(1, round(HOP_STEP_S / block_s))
+    for row in rows[step - 1::step]:
+        label = "  settling" if row["phase"] & SETTLE else "  holding" if row["phase"] & FREE else ""
+        print(f"  {row['t']:5.2f}    {pair(row['accel'])}    {pair(row['firmware'])}   {pair(row['dead'])}"
+              f"       {row['norm']:5.2f}{label}", file=out)
+    replay = max(off(row["fused"], row["firmware"]) for row in rows)
+    print(f"the drone's own figure and its replay here agree within {replay:.2f} deg", file=out)
+    flying = [row for row in rows if row["phase"] & FREE and not row["phase"] & 0x8C and row["accel"] is not None]
+    result = {"replay_deg": replay}
+    if flying:
+        seen = [sum(row["accel"][axis] for row in flying) / len(flying) for axis in range(2)]
+        held = [sum(row["firmware"][axis] for row in flying) / len(flying) for axis in range(2)]
+        result["flying_accel_deg"] = seen
+        print(f"at the top, for {len(flying) * block_s:.2f} s: the accelerometer reads roll {seen[0]:+.1f} pitch "
+              f"{seen[1]:+.1f} on average, the angle held was roll {held[0]:+.1f} pitch {held[1]:+.1f}", file=out)
+    before, after = recording["stand"], recording["stand_after"]
+    settled = [row for row in rows if row["phase"] & SETTLE]
+    quiet = settled and max(row["moving"] for row in settled[len(settled) // 2:]) < 20.0
+    print(f"standing before: roll {before[0]:+.1f} pitch {before[1]:+.1f}; back on the floor: roll {after[0]:+.1f} "
+          f"pitch {after[1]:+.1f}" + ("" if quiet else " (still moving when it was measured, do not trust it)"),
+          file=out)
+    result["landing"] = {}
+    flown_at = round(recording["flight_gain"], 2)
+    for gain in sorted(set(TRIED_GAINS) | {flown_at}):
+        end = attitude(recording, gain)[-1]
+        result["landing"][gain] = (end["fused"][0] - after[0], end["fused"][1] - after[1])
+    print("how far off the angle is once landed, against the accelerometer at rest (roll pitch):", file=out)
+    for gain, (roll, pitch) in result["landing"].items():
+        name = "gyro alone" if gain == 0 else f"pulled at {gain:.1f} /s in flight"
+        flown = "   <- this flight" if gain == flown_at else ""
+        print(f"  {name:28} {roll:+5.1f} {pitch:+5.1f}{flown}", file=out)
+    return result
+
+
 def report_hop(recording, out=sys.stdout):
     if recording.get("kind") != "hop":
         raise ValueError("not a recording of the hop test")
-    samples = recording["samples"]
+    samples = [sample for sample in recording["samples"] if not sample[3] & SETTLE]
     if not samples:
         raise ValueError("nothing recorded")
     dt = 1.0 / recording["rate_hz"]
@@ -136,7 +309,7 @@ def report_hop(recording, out=sys.stdout):
     bias = recording["bias"]
     planned_s = (recording["pre_ms"] + recording["pulse_ms"] + recording["rest_ms"]) / 1000.0
     lasted_s = len(samples) * dt
-    cut = lasted_s < planned_s - 0.05
+    cut = recording.get("cut", lasted_s < planned_s - 0.05)
     rates = [[sample[axis] / scale - bias[axis] for sample in samples] for axis in range(3)]
     angles = [[0.0] * len(samples) for _ in range(3)]
     for axis in range(3):
@@ -166,7 +339,9 @@ def report_hop(recording, out=sys.stdout):
     furthest = [max(abs(v) for v in angles[axis]) for axis in range(3)]
     print(f"furthest: roll {furthest[0]:.1f} deg, pitch {furthest[1]:.1f} deg, yaw {furthest[2]:.1f} deg; "
           f"fastest turn {max(max(abs(v) for v in rates[axis]) for axis in range(3)):.0f} deg/s", file=out)
-    return {"cut": cut, "furthest_deg": furthest, "lasted_s": lasted_s}
+    result = {"cut": cut, "furthest_deg": furthest, "lasted_s": lasted_s}
+    result["attitude"] = report_attitude_of_hop(recording, out)
+    return result
 
 
 HOP_STEP_S = 0.25
@@ -176,4 +351,4 @@ if __name__ == "__main__":
     default = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hold_last.json")
     with open(sys.argv[1] if len(sys.argv) > 1 else default) as f:
         loaded = json.load(f)
-    (report_hop if loaded.get("kind") == "hop" else report)(loaded)
+    {"hop": report_hop, "att": report_att}.get(loaded.get("kind"), report)(loaded)

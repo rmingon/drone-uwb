@@ -224,6 +224,7 @@ def run_ota(link, build):
 def record(link, command, name, timeout_s):
     info = {}
     chunks = {}
+    attitude = {}
     done = threading.Event()
     stopped = threading.Event()
 
@@ -234,6 +235,8 @@ def record(link, command, name, timeout_s):
             info.update(message["data"])
         elif kind == "ident":
             chunks[message["data"]["i"]] = message["data"]["g"]
+        elif kind == "ident_attitude":
+            attitude[message["data"]["i"]] = message["data"]["a"]
         else:
             print_log(message)
             if kind == "log":
@@ -244,6 +247,10 @@ def record(link, command, name, timeout_s):
 
     def received():
         return sum(len(values) // info.get("width", 4) for values in chunks.values())
+
+    def whole():
+        rows = sum(len(values) // info.get("attitude_width", 5) for values in attitude.values())
+        return bool(info) and received() >= info["samples"] and rows >= info.get("attitude", 0)
 
     link.on(watch)
     time.sleep(0.3)
@@ -256,7 +263,7 @@ def record(link, command, name, timeout_s):
         if stopped.is_set():
             sys.exit("the run did not complete, nothing to analyse")
         for _ in range(4):
-            if info and received() >= info["samples"]:
+            if whole():
                 break
             print(f"{received()} of {info.get('samples', '?')} samples received, asking again", flush=True)
             done.clear()
@@ -266,7 +273,7 @@ def record(link, command, name, timeout_s):
     except KeyboardInterrupt:
         link.stop_motors()
         sys.exit("interrupted, sent stop")
-    if not info or received() < info["samples"]:
+    if not whole():
         sys.exit("the recording did not arrive whole")
 
     flat = []
@@ -275,6 +282,11 @@ def record(link, command, name, timeout_s):
     recording = dict(info)
     width = info.get("width", 4)
     recording["samples"] = [flat[i:i + width] for i in range(0, info["samples"] * width, width)]
+    flat = []
+    for start in sorted(attitude):
+        flat.extend(attitude[start])
+    width = info.get("attitude_width", 5)
+    recording["attitude_samples"] = [flat[i:i + width] for i in range(0, info.get("attitude", 0) * width, width)]
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"{name}_last.json")
     with open(path, "w") as f:
         json.dump(recording, f)
@@ -326,8 +338,9 @@ def yaw_trim_from_hold():
         return 0.0
 
 
-LEAN_ROLL_DEG = -2.0
-LEAN_PITCH_DEG = -1.0
+LEAN_ROLL_DEG = -0.9
+LEAN_PITCH_DEG = -1.7
+FUSE_PER_S = 0.3
 TRIM_BLEND = 0.6
 TRIM_MAX = 0.25
 TRIM_WINDOW = 0.6
@@ -424,7 +437,17 @@ def run_hold(link, base, kick, yaw, gain_percent):
         sys.exit(f"cannot analyse: {error}")
 
 
-def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_roll, lean_pitch):
+def run_att(link, fuse, cue):
+    import hold_report
+
+    recording = record(link, f"att {round(fuse * 100)} {cue}", "att", 60)
+    try:
+        hold_report.report_att(recording)
+    except ValueError as error:
+        sys.exit(f"cannot analyse: {error}")
+
+
+def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_roll, lean_pitch, fuse):
     import hold_report
 
     if reset_trim and os.path.exists(trim_path()):
@@ -432,8 +455,8 @@ def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_
     trim, origin = load_trim()
     print("motors trimmed by " + " ".join(f"{value * 100:+.1f}" for value in trim) + f" % ({origin})", flush=True)
     send_gains(link, gain_percent, trim)
-    recording = record(link, f"hop {top} {hold_ms} {lift} {round(lean_roll * 10)} {round(lean_pitch * 10)}",
-                       "hop", 50)
+    recording = record(link, f"hop {top} {hold_ms} {lift} {round(lean_roll * 10)} {round(lean_pitch * 10)} "
+                             f"{round(fuse * 100)}", "hop", 50)
     try:
         result = hold_report.report_hop(recording)
     except ValueError as error:
@@ -455,7 +478,7 @@ def main():
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     parser = argparse.ArgumentParser(description="drone wifi link")
-    parser.add_argument("action", nargs="?", default="console", choices=["console", "logs", "cmd", "ota", "reboot", "ident", "spin", "hold", "hop"])
+    parser.add_argument("action", nargs="?", default="console", choices=["console", "logs", "cmd", "ota", "reboot", "ident", "spin", "hold", "hop", "att"])
     parser.add_argument("command", nargs="?", help="for cmd: the bench command, quoted")
     parser.add_argument("--ip")
     parser.add_argument("--no-build", action="store_true")
@@ -474,6 +497,13 @@ def main():
                              "motors 2 and 4)")
     parser.add_argument("--lean-pitch", type=float, default=LEAN_PITCH_DEG,
                         help="for hop: degrees of pitch to fly at (positive leans towards motors 3 and 4)")
+    parser.add_argument("--fuse", type=float,
+                        help="for att and hop: how fast the accelerometer pulls the angle, per second (0.3 by "
+                             "default; for hop, 0 leaves the angle to the gyro alone and only records the "
+                             "accelerometer)")
+    parser.add_argument("--cue", type=int, default=0,
+                        help="for att: duty motor 1 turns at for 200 ms when the recording starts, as a signal "
+                             "(0: no motor at all; 30 at most; the supply is not checked for it)")
     parser.add_argument("--lift", type=int, default=0,
                         help="for hop: the duty from which the loop holds the attitude, just under what lifts "
                              "the drone (0: it only damps, for a run that stays on the floor)")
@@ -502,7 +532,9 @@ def main():
         run_hold(link, 45 if args.base is None else args.base, args.kick, args.yaw, args.gain)
     elif args.action == "hop":
         run_hop(link, args.top, args.hold_ms, args.lift, args.gain, args.reset_trim, args.keep_trim,
-                args.lean_roll, args.lean_pitch)
+                args.lean_roll, args.lean_pitch, FUSE_PER_S if args.fuse is None else args.fuse)
+    elif args.action == "att":
+        run_att(link, FUSE_PER_S if args.fuse is None else args.fuse, args.cue)
     elif args.action == "reboot":
         link.send({"reboot": True})
         time.sleep(0.5)

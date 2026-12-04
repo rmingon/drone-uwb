@@ -620,6 +620,114 @@ static uint32_t s_ident_pre_ms, s_ident_pulse_ms, s_ident_rest_ms;
 static float s_ident_bias[3], s_ident_damp[3];
 static float s_ident_yaw_step;
 
+static const uint32_t ATT_BLOCK = 5;
+static const float ATT_GROUND_GAIN_PER_S = 2.0f;
+static const float ATT_ACCEL_BAND_G = 0.2f;
+static const float ATT_UNITS_PER_G = 4096.0f;
+static const float ATT_UNITS_PER_DEG = 100.0f;
+static const long ATT_DEFAULT_GAIN_HUNDREDTHS = 30;
+static const long ATT_MAX_GAIN_HUNDREDTHS = 500;
+static const size_t ATT_SAMPLES = IDENT_SAMPLES / ATT_BLOCK + 1;
+static const size_t ATT_CHUNK = 30;
+static const size_t ATT_WIDTH = 5;
+static const uint32_t ATT_STILL_MAX_MS = 20000;
+static const float ATT_STILL_DPS = 1.5f;
+static const uint32_t ATT_CUE_MS = 200;
+static const long ATT_CUE_MAX_DUTY = 30;
+static const uint8_t ATT_CUE_MOTOR = 0;
+
+struct AttitudeSample {
+    int16_t accel[3];
+    int16_t angle[2];
+};
+
+struct Attitude {
+    float up[3];
+    float weight;
+    float load;
+    float sum[3];
+    uint32_t summed, steps;
+};
+
+static AttitudeSample s_att[ATT_SAMPLES];
+static size_t s_att_count;
+static float s_att_stand[2], s_att_after[2], s_att_gain, s_att_weight;
+static bool s_att_cut;
+
+static void up_normalise(float up[3]) {
+    const float norm = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (norm > 0.0f) {
+        for (int i = 0; i < 3; i++) {
+            up[i] /= norm;
+        }
+    }
+}
+
+static void up_angles(const float up[3], float *roll_deg, float *pitch_deg) {
+    *roll_deg = atan2f(up[1], up[2]) * 180.0f / (float)M_PI;
+    *pitch_deg = -atan2f(up[0], up[2]) * 180.0f / (float)M_PI;
+}
+
+static void up_turn(float up[3], const float rate_dps[3]) {
+    const float k = (float)M_PI / 180.0f * IDENT_STEP_MS / 1000.0f;
+    const float w[3] = {rate_dps[0] * k, rate_dps[1] * k, rate_dps[2] * k};
+    const float turned[3] = {up[0] + up[1] * w[2] - up[2] * w[1], up[1] + up[2] * w[0] - up[0] * w[2],
+                             up[2] + up[0] * w[1] - up[1] * w[0]};
+    for (int i = 0; i < 3; i++) {
+        up[i] = turned[i];
+    }
+    up_normalise(up);
+}
+
+static void attitude_start(Attitude *attitude, const float up[3], float weight_g) {
+    *attitude = {};
+    attitude->weight = weight_g;
+    s_att_weight = weight_g;
+    for (int i = 0; i < 3; i++) {
+        attitude->up[i] = up[i];
+    }
+}
+
+static void attitude_step(Attitude *attitude, const float rate_dps[3], const float *accel_g, float gain_per_s) {
+    up_turn(attitude->up, rate_dps);
+    if (accel_g != nullptr) {
+        for (int i = 0; i < 3; i++) {
+            attitude->sum[i] += accel_g[i];
+        }
+        attitude->summed++;
+    }
+    if (++attitude->steps < ATT_BLOCK) {
+        return;
+    }
+    float mean[3] = {0, 0, 0};
+    if (attitude->summed > 0) {
+        for (int i = 0; i < 3; i++) {
+            mean[i] = attitude->sum[i] / attitude->summed;
+        }
+        const float norm = sqrtf(mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]);
+        attitude->load = norm / attitude->weight;
+        if (fabsf(attitude->load - 1.0f) <= ATT_ACCEL_BAND_G) {
+            const float blend = gain_per_s * ATT_BLOCK * IDENT_STEP_MS / 1000.0f;
+            for (int i = 0; i < 3; i++) {
+                attitude->up[i] += blend * (mean[i] / norm - attitude->up[i]);
+            }
+            up_normalise(attitude->up);
+        }
+    }
+    if (s_att_count < ATT_SAMPLES) {
+        AttitudeSample &sample = s_att[s_att_count++];
+        float roll, pitch;
+        up_angles(attitude->up, &roll, &pitch);
+        for (int i = 0; i < 3; i++) {
+            sample.accel[i] = (int16_t)lroundf(fmaxf(-7.9f, fminf(7.9f, mean[i])) * ATT_UNITS_PER_G);
+        }
+        sample.angle[0] = (int16_t)lroundf(roll * ATT_UNITS_PER_DEG);
+        sample.angle[1] = (int16_t)lroundf(pitch * ATT_UNITS_PER_DEG);
+    }
+    attitude->sum[0] = attitude->sum[1] = attitude->sum[2] = 0;
+    attitude->summed = attitude->steps = 0;
+}
+
 static const uint32_t HANG_CALM_MAX_MS = 10000;
 static const uint32_t HANG_CALM_HOLD_MS = 400;
 static const float HANG_CALM_DPS = 15.0f;
@@ -704,6 +812,20 @@ static void ident_dump(void) {
     cJSON_AddItemToObject(info, "bias", cJSON_CreateFloatArray(s_ident_bias, 3));
     cJSON_AddItemToObject(info, "damp", cJSON_CreateFloatArray(s_ident_damp, 3));
     cJSON_AddNumberToObject(info, "yaw_step", s_ident_yaw_step);
+    cJSON_AddNumberToObject(info, "attitude", s_att_count);
+    if (s_att_count > 0) {
+        cJSON_AddNumberToObject(info, "attitude_every", ATT_BLOCK);
+        cJSON_AddNumberToObject(info, "attitude_width", ATT_WIDTH);
+        cJSON_AddNumberToObject(info, "units_per_g", ATT_UNITS_PER_G);
+        cJSON_AddNumberToObject(info, "units_per_deg", ATT_UNITS_PER_DEG);
+        cJSON_AddNumberToObject(info, "accel_band_g", ATT_ACCEL_BAND_G);
+        cJSON_AddNumberToObject(info, "weight_g", s_att_weight);
+        cJSON_AddNumberToObject(info, "ground_gain", ATT_GROUND_GAIN_PER_S);
+        cJSON_AddNumberToObject(info, "flight_gain", s_att_gain);
+        cJSON_AddItemToObject(info, "stand", cJSON_CreateFloatArray(s_att_stand, 2));
+        cJSON_AddItemToObject(info, "stand_after", cJSON_CreateFloatArray(s_att_after, 2));
+        cJSON_AddBoolToObject(info, "cut", s_att_cut);
+    }
     link_send("ident_info", info);
 
     for (size_t start = 0; start < s_ident_count; start += IDENT_CHUNK) {
@@ -724,6 +846,24 @@ static void ident_dump(void) {
         cJSON_AddNumberToObject(chunk, "i", start);
         cJSON_AddItemToObject(chunk, "g", cJSON_CreateIntArray(flat, (int)(n * IDENT_WIDTH)));
         link_send("ident", chunk);
+        vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    for (size_t start = 0; start < s_att_count; start += ATT_CHUNK) {
+        const size_t n = s_att_count - start < ATT_CHUNK ? s_att_count - start : ATT_CHUNK;
+        int flat[ATT_CHUNK * ATT_WIDTH];
+        for (size_t i = 0; i < n; i++) {
+            const AttitudeSample &sample = s_att[start + i];
+            int *numbers = &flat[ATT_WIDTH * i];
+            numbers[0] = sample.accel[0];
+            numbers[1] = sample.accel[1];
+            numbers[2] = sample.accel[2];
+            numbers[3] = sample.angle[0];
+            numbers[4] = sample.angle[1];
+        }
+        cJSON *chunk = cJSON_CreateObject();
+        cJSON_AddNumberToObject(chunk, "i", start);
+        cJSON_AddItemToObject(chunk, "a", cJSON_CreateIntArray(flat, (int)(n * ATT_WIDTH)));
+        link_send("ident_attitude", chunk);
         vTaskDelay(pdMS_TO_TICKS(15));
     }
     ESP_LOGI(TAG, "%s: %u samples sent", s_ident_kind, (unsigned)s_ident_count);
@@ -755,6 +895,7 @@ static void ident(uint8_t base, uint8_t delta, long damp_percent) {
              IDENT_SAMPLES * IDENT_STEP_MS / 1000.0f, dry ? " (motors off)" : "");
 
     s_ident_count = 0;
+    s_att_count = 0;
     s_ident_kind = "ident";
     s_ident_yaw_step = 0;
     s_ident_pre_ms = 0;
@@ -917,6 +1058,7 @@ static void spin(uint8_t duty) {
              volts * duty / 255.0f, (unsigned long)SPIN_ON_MS);
 
     s_ident_count = 0;
+    s_att_count = 0;
     s_ident_kind = "spin";
     s_ident_pre_ms = SPIN_PRE_MS;
     s_ident_pulse_ms = SPIN_ON_MS;
@@ -1060,13 +1202,18 @@ static float loop_scale(const AttitudeLoop *loop, float duty) {
     return fmaxf(HOLD_MIN_SCALE, fminf(HOLD_MAX_SCALE, loop->gains.base / fmaxf(duty, 1.0f)));
 }
 
+static void loop_turn(AttitudeLoop *loop, const float rate[3]) {
+    for (int i = 0; i < 3; i++) {
+        loop->angle[i] += rate[i] * IDENT_STEP_MS / 1000.0f;
+    }
+}
+
 static void loop_step(AttitudeLoop *loop, const float rate[3], const float target[3], float scale,
                       float correction[MOTOR_COUNT]) {
     const float dt = IDENT_STEP_MS / 1000.0f;
     const bench_gains_t &gains = loop->gains;
     float accel[3];
     for (int i = 0; i < 3; i++) {
-        loop->angle[i] += rate[i] * dt;
         const float before_dps = loop->smooth[i];
         loop->smooth[i] = loop->b0 * rate[i] + loop->z1[i];
         loop->z1[i] = loop->b1 * rate[i] - loop->a1 * loop->smooth[i] + loop->z2[i];
@@ -1107,6 +1254,7 @@ static void hold(uint8_t base, uint8_t kick, long yaw_step) {
              yaw_step, IDENT_SAMPLES * IDENT_STEP_MS / 1000.0f);
 
     s_ident_count = 0;
+    s_att_count = 0;
     s_ident_kind = "hold";
     s_ident_pre_ms = 0;
     s_ident_pulse_ms = IDENT_PULSE_MS;
@@ -1201,6 +1349,7 @@ static void hold(uint8_t base, uint8_t kick, long yaw_step) {
 
         float corrections[MOTOR_COUNT] = {0, 0, 0, 0};
         if (holding) {
+            loop_turn(&loop, rate);
             loop_step(&loop, rate, target, scale, corrections);
             tilted = fmaxf(tilted, fmaxf(fabsf(angle[0]), fabsf(angle[1])));
             if (fabsf(angle[0]) > HOLD_MAX_TILT_DEG || fabsf(angle[1]) > HOLD_MAX_TILT_DEG) {
@@ -1247,14 +1396,141 @@ static void hold(uint8_t base, uint8_t kick, long yaw_step) {
     ident_dump();
 }
 
-static bool standing_tilt(const char *name, float *roll_deg, float *pitch_deg) {
-    float bias[3], gravity[3], up[3];
-    if (!imu_reference(name, bias, gravity, up)) {
+static bool standing_tilt(const char *name, float *roll_deg, float *pitch_deg, float up[3] = nullptr,
+                          float *weight_g = nullptr) {
+    float bias[3], gravity[3], measured[3];
+    if (!imu_reference(name, bias, gravity, measured)) {
         return false;
     }
-    *roll_deg = atan2f(up[1], up[2]) * 180.0f / (float)M_PI;
-    *pitch_deg = -atan2f(up[0], up[2]) * 180.0f / (float)M_PI;
+    up_angles(measured, roll_deg, pitch_deg);
+    if (weight_g != nullptr) {
+        *weight_g = sqrtf(gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]);
+    }
+    if (up != nullptr) {
+        for (int i = 0; i < 3; i++) {
+            up[i] = measured[i];
+        }
+    }
     return true;
+}
+
+static void att(long gain_hundredths, long cue_duty) {
+    if (!imu_init()) {
+        ESP_LOGW(TAG, "att: refused, the IMU is not ready");
+        return;
+    }
+    const float gain = gain_hundredths / 100.0f;
+    s_ident_count = 0;
+    s_att_count = 0;
+    s_ident_kind = "att";
+    s_ident_pre_ms = 0;
+    s_ident_pulse_ms = IDENT_SAMPLES * IDENT_STEP_MS;
+    s_ident_rest_ms = 0;
+    s_ident_base = 0;
+    s_ident_delta = 0;
+    s_ident_battery = 0;
+    s_ident_late = 0;
+    s_ident_yaw_step = 0;
+    for (int i = 0; i < 3; i++) {
+        s_ident_bias[i] = 0;
+        s_ident_damp[i] = 0;
+    }
+
+    const char *why = nullptr;
+    float up[3], weight, still_rms = 0;
+    bool still = false;
+    const int64_t give_up = esp_timer_get_time() + (int64_t)ATT_STILL_MAX_MS * 1000;
+    while (!still && esp_timer_get_time() < give_up) {
+        uint32_t waited_ms;
+        float left_dps;
+        if (!wait_calm(&why, &waited_ms, &left_dps) || !hanging_bias(s_ident_bias, &still_rms, &why)) {
+            ESP_LOGW(TAG, "att: STOPPED before the start, %s", why);
+            return;
+        }
+        if (left_dps > HANG_CALM_DPS || still_rms > ATT_STILL_DPS) {
+            continue;
+        }
+        if (!standing_tilt("att", &s_att_stand[0], &s_att_stand[1], up, &weight)) {
+            return;
+        }
+        float after[3], after_rms;
+        if (!hanging_bias(after, &after_rms, &why)) {
+            ESP_LOGW(TAG, "att: STOPPED before the start, %s", why);
+            return;
+        }
+        still = after_rms <= ATT_STILL_DPS && fabsf(after[0] - s_ident_bias[0]) <= ATT_STILL_DPS &&
+                fabsf(after[1] - s_ident_bias[1]) <= ATT_STILL_DPS &&
+                fabsf(after[2] - s_ident_bias[2]) <= ATT_STILL_DPS;
+    }
+    if (!still) {
+        ESP_LOGW(TAG, "att: refused, the drone never stayed still for 2 s");
+        return;
+    }
+    s_att_after[0] = s_att_after[1] = 0;
+    s_att_gain = gain;
+    s_att_cut = false;
+    ESP_LOGI(TAG, "att: still, gyro bias %+.2f %+.2f %+.2f deg/s, standing at roll %+.1f pitch %+.1f deg, the "
+                  "accelerometer pulling at %.2f /s: move the drone now, %lu ms are recorded",
+             s_ident_bias[0], s_ident_bias[1], s_ident_bias[2], s_att_stand[0], s_att_stand[1], gain,
+             (unsigned long)(IDENT_SAMPLES * IDENT_STEP_MS));
+    if (cue_duty > 0) {
+        ESP_LOGW(TAG, "att: motor %u turns for %lu ms at %ld/255 as the signal, the supply is not checked for it",
+                 ATT_CUE_MOTOR + 1, (unsigned long)ATT_CUE_MS, cue_duty);
+    }
+
+    Attitude attitude;
+    attitude_start(&attitude, up, weight);
+    float dead[3] = {up[0], up[1], up[2]};
+    int16_t last[3] = {0, 0, 0};
+    float rate[3] = {0, 0, 0};
+
+    const UBaseType_t priority = uxTaskPriorityGet(nullptr);
+    vTaskPrioritySet(nullptr, IDENT_PRIORITY);
+    TickType_t wake = xTaskGetTickCount();
+    for (size_t n = 0; n < IDENT_SAMPLES; n++) {
+        const TickType_t before = xTaskGetTickCount();
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(IDENT_STEP_MS));
+        if (xTaskGetTickCount() - before > pdMS_TO_TICKS(IDENT_STEP_MS) + 1) {
+            s_ident_late++;
+        }
+        if (!keep_running(&why)) {
+            break;
+        }
+        uint8_t phase = 0;
+        float g[3], a[3];
+        const bool read = imu_read(g, a);
+        if (read) {
+            for (int i = 0; i < 3; i++) {
+                last[i] = (int16_t)lroundf(fmaxf(-1600.0f, fminf(1600.0f, g[i])) * IDENT_UNITS_PER_DPS);
+                rate[i] = g[i] - s_ident_bias[i];
+            }
+        } else {
+            phase |= IDENT_MISSED;
+        }
+        attitude_step(&attitude, rate, read ? a : nullptr, gain);
+        up_turn(dead, rate);
+        const uint8_t cue = n * IDENT_STEP_MS < ATT_CUE_MS ? (uint8_t)cue_duty : 0;
+        if (cue_duty > 0 && n * IDENT_STEP_MS <= ATT_CUE_MS) {
+            motors_set(ATT_CUE_MOTOR, cue);
+        }
+        s_ident[n] = {{last[0], last[1], last[2]}, phase, {0, 0, 0, 0}};
+        s_ident[n].duty[ATT_CUE_MOTOR] = cue;
+        s_ident_count = n + 1;
+    }
+    motors_stop();
+    vTaskPrioritySet(nullptr, priority);
+
+    float roll, pitch, dead_roll, dead_pitch;
+    up_angles(attitude.up, &roll, &pitch);
+    up_angles(dead, &dead_roll, &dead_pitch);
+    if (why != nullptr) {
+        ESP_LOGW(TAG, "att: STOPPED after %u samples, %s", (unsigned)s_ident_count, why);
+        return;
+    }
+    ESP_LOGI(TAG, "att: recorded %u samples, %lu late wake-ups, ends at roll %+.1f pitch %+.1f deg, the gyro "
+                  "alone says roll %+.1f pitch %+.1f",
+             (unsigned)s_ident_count, (unsigned long)s_ident_late, roll, pitch, dead_roll, dead_pitch);
+    ident_dump();
 }
 
 static void level(void) {
@@ -1273,15 +1549,22 @@ static const float HOP_RAMP_DUTY_PER_S = 30.0f;
 static const float HOP_FREE_RAMP_DUTY_PER_S = 100.0f;
 static const long HOP_DEFAULT_HOLD_MS = 1000;
 static const long HOP_MAX_HOLD_MS = 3000;
-static const uint32_t HOP_DOWN_MS = 500;
+static const uint32_t HOP_DROP_MS = 100;
+static const float HOP_SINK_SHARE = 0.92f;
+static const float HOP_SINK_DUTY_PER_S = 20.0f;
+static const float HOP_LANDED_LOAD = 1.5f;
 static const float HOP_MAX_CORRECTION = 25.0f;
 static const float HOP_MAX_TILT_DEG = 20.0f;
 static const float HOP_MAX_RATE_DPS = 400.0f;
 static const uint8_t HOP_FREE = 1 << 4;
+static const uint8_t HOP_SETTLE = 1 << 5;
+static const uint32_t HOP_SETTLE_MS = 1000;
 static const float HOP_MAX_LEVEL_DEG = 5.0f;
 static const long HOP_MAX_LEAN_TENTHS = 40;
 
-static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, float lean_pitch_deg) {
+static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, float lean_pitch_deg,
+                float flight_gain) {
+    const bool fused = flight_gain > 0.0f;
     float volts;
     if (!supply_ok("hop", &volts)) {
         return;
@@ -1310,8 +1593,11 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
     const float free_duty = !frees ? top_duty : fmaxf(HOP_START_DUTY, (float)free_from);
     const uint32_t up_ms = HOP_START_MS + (uint32_t)((free_duty - HOP_START_DUTY) / HOP_RAMP_DUTY_PER_S * 1000.0f) +
                            (uint32_t)((top_duty - free_duty) / HOP_FREE_RAMP_DUTY_PER_S * 1000.0f);
-    const uint32_t total_ms = up_ms + (uint32_t)hold_ms + HOP_DOWN_MS;
-    if (total_ms / IDENT_STEP_MS + 2 > IDENT_SAMPLES) {
+    const float sink_duty = fmaxf(HOP_START_DUTY, top_duty * HOP_SINK_SHARE);
+    const uint32_t sink_ms = (uint32_t)((sink_duty - HOP_START_DUTY) / HOP_SINK_DUTY_PER_S * 1000.0f);
+    const uint32_t down_all_ms = HOP_DROP_MS + sink_ms;
+    const uint32_t total_ms = up_ms + (uint32_t)hold_ms + down_all_ms;
+    if ((total_ms + HOP_SETTLE_MS) / IDENT_STEP_MS + 2 > IDENT_SAMPLES) {
         ESP_LOGW(TAG, "hop: refused, %lu ms is more than can be recorded", (unsigned long)total_ms);
         return;
     }
@@ -1319,19 +1605,20 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
         ESP_LOGI(TAG, "hop: up to %.0f/255 (%.2f V average, the limit is %.0f) in %lu ms, the loop holding from "
                       "%.0f on, held %ld ms, down in %lu ms",
                  top_duty, volts * top_duty / 255.0f, max_duty, (unsigned long)up_ms, free_duty, hold_ms,
-                 (unsigned long)HOP_DOWN_MS);
+                 (unsigned long)down_all_ms);
     } else {
         ESP_LOGI(TAG, "hop: up to %.0f/255 (%.2f V average, the limit is %.0f) in %lu ms, the loop only damping, "
                       "held %ld ms, down in %lu ms",
                  top_duty, volts * top_duty / 255.0f, max_duty, (unsigned long)up_ms, hold_ms,
-                 (unsigned long)HOP_DOWN_MS);
+                 (unsigned long)down_all_ms);
     }
 
     s_ident_count = 0;
+    s_att_count = 0;
     s_ident_kind = "hop";
     s_ident_pre_ms = up_ms;
     s_ident_pulse_ms = (uint32_t)hold_ms;
-    s_ident_rest_ms = HOP_DOWN_MS;
+    s_ident_rest_ms = down_all_ms;
     s_ident_base = (uint8_t)lroundf(top_duty);
     s_ident_delta = frees ? (uint8_t)lroundf(free_duty) : 0;
     s_ident_battery = volts;
@@ -1354,18 +1641,37 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
         return;
     }
     float stand_roll = 0, stand_pitch = 0;
-    standing_tilt("hop", &stand_roll, &stand_pitch);
+    float up[3], weight;
+    if (!standing_tilt("hop", &stand_roll, &stand_pitch, up, &weight)) {
+        return;
+    }
+    s_att_stand[0] = stand_roll;
+    s_att_stand[1] = stand_pitch;
+    s_att_after[0] = s_att_after[1] = 0;
+    s_att_gain = flight_gain;
+    s_att_cut = false;
     ESP_LOGI(TAG, "hop: still, gyro bias %+.2f %+.2f %+.2f deg/s, moving %.2f deg/s rms, standing at roll %+.1f "
                   "pitch %+.1f deg from level, to fly at roll %+.1f pitch %+.1f",
              s_ident_bias[0], s_ident_bias[1], s_ident_bias[2], still_rms, stand_roll, stand_pitch, lean_roll_deg,
              lean_pitch_deg);
+    if (fused) {
+        ESP_LOGI(TAG, "hop: the angle comes from the gyro and the accelerometer, which pulls at %.2f /s in flight",
+                 flight_gain);
+    } else {
+        ESP_LOGI(TAG, "hop: the angle comes from the gyro alone, the accelerometer is only recorded");
+    }
+    Attitude attitude;
+    attitude_start(&attitude, up, weight);
+    float dead[3] = {up[0], up[1], up[2]};
 
     const float dt = IDENT_STEP_MS / 1000.0f;
     int16_t last[3] = {0, 0, 0};
     float rate[3] = {0, 0, 0};
     float turned[3] = {0, 0, 0};
-    const float target[3] = {lean_roll_deg - fmaxf(-HOP_MAX_LEVEL_DEG, fminf(HOP_MAX_LEVEL_DEG, stand_roll)),
-                             lean_pitch_deg - fmaxf(-HOP_MAX_LEVEL_DEG, fminf(HOP_MAX_LEVEL_DEG, stand_pitch)), 0};
+    const float target[3] = {
+        fused ? lean_roll_deg : lean_roll_deg - fmaxf(-HOP_MAX_LEVEL_DEG, fminf(HOP_MAX_LEVEL_DEG, stand_roll)),
+        fused ? lean_pitch_deg : lean_pitch_deg - fmaxf(-HOP_MAX_LEVEL_DEG, fminf(HOP_MAX_LEVEL_DEG, stand_pitch)),
+        0};
     AttitudeLoop loop;
     loop_start(&loop);
     float applied[MOTOR_COUNT] = {0, 0, 0, 0};
@@ -1390,7 +1696,8 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
         uint8_t phase = 0;
         bool too_fast = false;
         float g[3], a[3];
-        if (imu_read(g, a)) {
+        const bool read = imu_read(g, a);
+        if (read) {
             for (int i = 0; i < 3; i++) {
                 last[i] = (int16_t)lroundf(fmaxf(-1600.0f, fminf(1600.0f, g[i])) * IDENT_UNITS_PER_DPS);
                 rate[i] = g[i] - s_ident_bias[i];
@@ -1416,14 +1723,16 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
             throttle = top_duty;
         } else {
             const uint32_t down_ms = t - (uint32_t)top_at_ms - (uint32_t)hold_ms;
-            if (down_ms >= HOP_DOWN_MS) {
+            if (down_ms >= down_all_ms) {
                 break;
             }
-            throttle = top_duty * (1.0f - (float)down_ms / HOP_DOWN_MS);
+            throttle = down_ms < HOP_DROP_MS
+                           ? top_duty + (sink_duty - top_duty) * down_ms / HOP_DROP_MS
+                           : sink_duty - HOP_SINK_DUTY_PER_S * (down_ms - HOP_DROP_MS) / 1000.0f;
             phase |= IDENT_STATE_AFTER;
         }
         if (too_fast) {
-            if ((phase & IDENT_STATE_AFTER) && throttle < HOP_START_DUTY) {
+            if (phase & IDENT_STATE_AFTER) {
                 landed = true;
                 break;
             }
@@ -1439,6 +1748,15 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
                 loop.integral[i] = 0;
                 loop.angle[i] = 0;
             }
+        }
+        attitude_step(&attitude, rate, read ? a : nullptr, free ? flight_gain : ATT_GROUND_GAIN_PER_S);
+        if ((phase & IDENT_STATE_AFTER) && attitude.load > HOP_LANDED_LOAD) {
+            landed = true;
+        }
+        up_turn(dead, rate);
+        loop_turn(&loop, rate);
+        if (fused) {
+            up_angles(attitude.up, &loop.angle[0], &loop.angle[1]);
         }
 
         float corrections[MOTOR_COUNT];
@@ -1472,21 +1790,50 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
         s_ident[n].gyro[2] = last[2];
         s_ident[n].phase = phase;
         s_ident_count = n + 1;
-        if (why != nullptr) {
+        if (why != nullptr || landed) {
             break;
         }
     }
     motors_stop();
+    const size_t flown = s_ident_count;
+    for (size_t n = flown; n < IDENT_SAMPLES && n - flown < HOP_SETTLE_MS / IDENT_STEP_MS; n++) {
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(IDENT_STEP_MS));
+        uint8_t phase = HOP_SETTLE;
+        float g[3], a[3];
+        const bool read = imu_read(g, a);
+        if (read) {
+            for (int i = 0; i < 3; i++) {
+                last[i] = (int16_t)lroundf(fmaxf(-1600.0f, fminf(1600.0f, g[i])) * IDENT_UNITS_PER_DPS);
+                rate[i] = g[i] - s_ident_bias[i];
+            }
+        } else {
+            phase |= IDENT_MISSED;
+        }
+        attitude_step(&attitude, rate, read ? a : nullptr, 0.0f);
+        up_turn(dead, rate);
+        s_ident[n] = {{last[0], last[1], last[2]}, phase, {0, 0, 0, 0}};
+        s_ident_count = n + 1;
+    }
     vTaskPrioritySet(nullptr, priority);
+
+    s_att_cut = why != nullptr;
+    float kept_roll, kept_pitch, dead_roll, dead_pitch;
+    up_angles(attitude.up, &kept_roll, &kept_pitch);
+    up_angles(dead, &dead_roll, &dead_pitch);
+    if (standing_tilt("hop landing", &s_att_after[0], &s_att_after[1])) {
+        ESP_LOGI(TAG, "hop: back on the floor at roll %+.1f pitch %+.1f deg, where the gyro alone says %+.1f %+.1f "
+                      "and the gyro with the accelerometer %+.1f %+.1f",
+                 s_att_after[0], s_att_after[1], dead_roll, dead_pitch, kept_roll, kept_pitch);
+    }
 
     if (why != nullptr) {
         ESP_LOGW(TAG, "hop: CUT after %lu ms at %.0f/255, %s (tilted %.0f deg at most, turned %+.0f %+.0f %+.0f)",
-                 (unsigned long)(s_ident_count * IDENT_STEP_MS), throttle, why, tilted, turned[0], turned[1],
+                 (unsigned long)(flown * IDENT_STEP_MS), throttle, why, tilted, turned[0], turned[1],
                  turned[2]);
     } else {
         ESP_LOGI(TAG, "hop: done%s, %lu late wake-ups, the loop moved a motor by %.1f at most (%lu samples at the "
                       "limit), tilted %.0f deg at most, ended at %+.0f %+.0f %+.0f deg",
-                 landed ? " (down before the motors were off)" : "", (unsigned long)s_ident_late, pushed, (unsigned long)limited, tilted, turned[0], turned[1],
+                 landed ? " (cut as it touched down)" : "", (unsigned long)s_ident_late, pushed, (unsigned long)limited, tilted, turned[0], turned[1],
                  turned[2]);
     }
     ident_dump();
@@ -1521,15 +1868,21 @@ static void run(const char *line) {
               damp < 0 ? 0 : damp > IDENT_MAX_DAMP_PERCENT ? IDENT_MAX_DAMP_PERCENT : damp);
     } else if (strcmp(line, "level") == 0) {
         level();
+    } else if (strcmp(line, "att") == 0 || strncmp(line, "att ", 4) == 0) {
+        long gain = ATT_DEFAULT_GAIN_HUNDREDTHS, cue = 0;
+        sscanf(line + 3, "%ld %ld", &gain, &cue);
+        att(gain < 0 ? 0 : gain > ATT_MAX_GAIN_HUNDREDTHS ? ATT_MAX_GAIN_HUNDREDTHS : gain,
+            cue < 0 ? 0 : cue > ATT_CUE_MAX_DUTY ? ATT_CUE_MAX_DUTY : cue);
     } else if (strcmp(line, "hop") == 0 || strncmp(line, "hop ", 4) == 0) {
-        long top = 0, hold_ms = HOP_DEFAULT_HOLD_MS, free_from = 0, lean_roll = 0, lean_pitch = 0;
-        sscanf(line + 3, "%ld %ld %ld %ld %ld", &top, &hold_ms, &free_from, &lean_roll, &lean_pitch);
+        long top = 0, hold_ms = HOP_DEFAULT_HOLD_MS, free_from = 0, lean_roll = 0, lean_pitch = 0, fuse = 0;
+        sscanf(line + 3, "%ld %ld %ld %ld %ld %ld", &top, &hold_ms, &free_from, &lean_roll, &lean_pitch, &fuse);
+        fuse = fuse < 0 ? 0 : fuse > ATT_MAX_GAIN_HUNDREDTHS ? ATT_MAX_GAIN_HUNDREDTHS : fuse;
         lean_roll = lean_roll < -HOP_MAX_LEAN_TENTHS ? -HOP_MAX_LEAN_TENTHS
                     : lean_roll > HOP_MAX_LEAN_TENTHS ? HOP_MAX_LEAN_TENTHS : lean_roll;
         lean_pitch = lean_pitch < -HOP_MAX_LEAN_TENTHS ? -HOP_MAX_LEAN_TENTHS
                      : lean_pitch > HOP_MAX_LEAN_TENTHS ? HOP_MAX_LEAN_TENTHS : lean_pitch;
         hop(top, hold_ms < 0 ? 0 : hold_ms > HOP_MAX_HOLD_MS ? HOP_MAX_HOLD_MS : hold_ms, free_from,
-            lean_roll / 10.0f, lean_pitch / 10.0f);
+            lean_roll / 10.0f, lean_pitch / 10.0f, fuse / 100.0f);
     } else if (strcmp(line, "hold") == 0 || strncmp(line, "hold ", 5) == 0) {
         long base = HOLD_DEFAULT_BASE, kick = HOLD_DEFAULT_KICK, yaw = HOLD_DEFAULT_YAW_DEG;
         sscanf(line + 4, "%ld %ld %ld", &base, &kick, &yaw);
@@ -1540,7 +1893,7 @@ static void run(const char *line) {
         const long duty = argument(line, TRACE_DEFAULT_DUTY);
         trace((uint8_t)(duty < 0 ? 0 : duty > PULSE_MAX_DUTY ? PULSE_MAX_DUTY : duty));
     } else {
-        ESP_LOGW(TAG, "unknown command \"%s\" (m1..m4 [duty], ma [duty], t <duty>, to, trace [duty], ident [base] [delta] [damp], spin [duty], hold [base] [kick] [yaw], hop <top> [hold ms] [free from] [roll] [pitch], level, identdump, stop)", line);
+        ESP_LOGW(TAG, "unknown command \"%s\" (m1..m4 [duty], ma [duty], t <duty>, to, trace [duty], ident [base] [delta] [damp], spin [duty], hold [base] [kick] [yaw], hop <top> [hold ms] [free from] [roll] [pitch] [fuse], level, att [gain] [cue duty], identdump, stop)", line);
     }
 }
 
