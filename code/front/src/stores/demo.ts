@@ -1,8 +1,3 @@
-/*
- * A generated installation, so the interface can be looked at before any
- * hardware exists. Reached with ?demo=1.
- */
-
 import type { Snapshot } from "../types";
 
 const ANCHORS = [
@@ -15,14 +10,12 @@ const ANCHORS = [
 const distance = (a: (typeof ANCHORS)[number], b: (typeof ANCHORS)[number]) =>
   Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
-/** Ranging noise, so the numbers move the way real ones do. */
 const jitter = (seed: number) => Math.sin(seed) * 0.02;
 
 export const demoSnapshot = (): Snapshot => {
   const now = Date.now();
   const t = now / 1000;
 
-  /* a drone doing slow laps at head height */
   const drone = {
     x: 3 + 2 * Math.cos(t / 3),
     y: 3 + 2 * Math.sin(t / 3),
@@ -51,6 +44,9 @@ export const demoSnapshot = (): Snapshot => {
       main: a.main === true,
       ip: `192.168.1.${10 + a.address}`,
       lastSeen: now,
+      version: "demo",
+      hash: "0123456789abcdef",
+      current: true,
     })),
     links,
     layout: ANCHORS.map(({ address, x, y, z }) => ({ address, x, y, z })),
@@ -60,11 +56,13 @@ export const demoSnapshot = (): Snapshot => {
         ranges: ANCHORS.map((a, i) => ({
           anchor: a.address,
           distance: Math.hypot(a.x - drone.x, a.y - drone.y, a.z - drone.z) + jitter(t + i),
-          /* one anchor loses sight of it now and then */
           los: !(i === 2 && Math.sin(t / 4) > 0.6),
         })),
         position: { ...drone, used: 4, zAssumed: false },
+        telemetry: { altitude: drone.z + jitter(t * 3) * 4, battery: 7.9 - (t % 600) / 1000, at: now },
       },
     ],
+    firmware: null,
+    update: null,
   };
 };

@@ -1,4 +1,3 @@
-# put here your custom config value
 menu "Example Configuration"
 config ESP_WIFI_SSID
     string "WiFi SSID"

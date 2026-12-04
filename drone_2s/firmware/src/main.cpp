@@ -2,8 +2,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "baro.h"
 #include "battery.h"
+#include "bench.h"
+#include "i2c_bus.h"
+#include "imu.h"
 #include "led.h"
+#include "link.h"
 #include "motors.h"
 #include "uwb_tag.h"
 
@@ -37,6 +42,11 @@ static void status_task(void *arg) {
     for (;;) {
         const uwb_tag_state_t state = uwb_tag_state();
         show_state(state);
+        if (baro_ready()) {
+            ESP_LOGI(TAG, "baro %+.2f m, %.1f Pa, %.1f C", baro_altitude_m(), baro_pressure_pa(), baro_temperature_c());
+        } else {
+            ESP_LOGI(TAG, "baro not ready");
+        }
         ESP_LOGI(TAG, "battery %.2f V | uwb %s, eui %s, address %u, last anchor %u | blinks %lu, answers %lu, ranges %lu, retries %lu, cycles %lu",
                  battery_read_volts(), state_name(state), uwb_tag_eui(), uwb_tag_address(), uwb_tag_last_anchor(),
                  (unsigned long)uwb_tag_attempts(), (unsigned long)uwb_tag_answers(),
@@ -49,6 +59,11 @@ extern "C" void app_main(void) {
     motors_init();
     battery_init();
     led_init();
+    i2c_bus();
+    imu_init();
+    baro_start();
     uwb_tag_start();
+    bench_start();
+    link_start();
     xTaskCreatePinnedToCore(status_task, "status", STATUS_STACK_BYTES, nullptr, STATUS_PRIORITY, nullptr, STATUS_CORE);
 }

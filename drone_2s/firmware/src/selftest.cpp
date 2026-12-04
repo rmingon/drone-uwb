@@ -4,42 +4,44 @@
 #include <Wire.h>
 #include <stdarg.h>
 
+#include "driver/gpio.h"
+#include "driver/ledc.h"
+#include "esp_random.h"
+#include "soc/gpio_periph.h"
+#include "soc/gpio_reg.h"
 #include "soc/rtc_cntl_reg.h"
 #include "soc/soc.h"
 
 #include "pins.h"
 
-/* Board self-test: checks every component the ESP32 can reach and prints one
- * PASS/FAIL line per check on the serial port. Built by the "selftest"
- * environment only:
- *
- *   pio run -e selftest -t upload && pio device monitor
- *
- * The test runs at boot and again on the serial command "r". The status LED
- * shows red, green, blue during the run, then stays green (all passed) or red.
- *
- * Motors are never switched on by the test itself. On USB alone the BAT+ rail
- * is fed through D6, a small signal diode, so the motors must not draw from
- * it. "m1" to "m4" pulse one motor and are refused unless the battery sense
- * reads a 2S pack. */
-
 static const uint32_t MOTOR_PWM_HZ = 20000;
 static const uint8_t MOTOR_PWM_BITS = 8;
-static const uint8_t MOTOR_TEST_DUTY = 40; /* out of 255 */
+static const uint8_t MOTOR_TEST_DUTY = 40;
+static const uint8_t MOTOR_TEST_MAX_DUTY = 60;
 static const uint32_t MOTOR_TEST_MS = 500;
+static const uint32_t MOTOR_SPINUP_MS = 150;
+static const uint8_t THRUST_MAX_DUTY = 128;
+static const uint32_t THRUST_RAMP_MS = 300;
+static const uint32_t THRUST_HOLD_MS = 3000;
+static const uint8_t PWM_CHECK_PIN = 13;
+static const ledc_channel_t PWM_CHECK_CHANNEL = LEDC_CHANNEL_7;
+static const float TAKEOFF_MAX_MOTOR_VOLTS = 3.7f;
+static const uint8_t TAKEOFF_MAX_DUTY = 128;
+static const uint8_t TAKEOFF_START_DUTY = 40;
+static const uint32_t TAKEOFF_STEP_MS = 60;
+static const uint32_t TAKEOFF_HOLD_MS = 1500;
+static const float TAKEOFF_GYRO_DPS = 25.0f;
+static const float TAKEOFF_TILT_DEG = 6.0f;
+static const float TAKEOFF_ACCEL_G = 0.15f;
 static const uint8_t MOTOR_PINS[4] = {PIN_MOTOR_1, PIN_MOTOR_2, PIN_MOTOR_3, PIN_MOTOR_4};
 
-/* BAT+ sits near 4.3 V on USB (5 V minus D6) and between 6.0 and 8.4 V on a
- * 2S pack. */
 static const float BATTERY_MIN_VOLTS = 6.0f;
 static const float BATTERY_MAX_VOLTS = 8.6f;
-/* With 11 dB of attenuation the ADC tops out a little above 3.1 V. A sense
- * pin up there carries no information: a full 2S pack only brings it to 2.1 V. */
 static const uint32_t SENSE_SATURATED_MILLIVOLTS = 3000;
 static const float REGULATOR_OUT_VOLTS = 3.3f;
-static const float REGULATOR_DROPOUT_VOLTS = 1.2f; /* LM1117, datasheet */
+static const float REGULATOR_DROPOUT_VOLTS = 1.2f;
 
-static const uint8_t LED_LEVEL = 24; /* out of 255, easy on the eyes */
+static const uint8_t LED_LEVEL = 24;
 
 static uint8_t checkCount;
 static uint8_t failCount;
@@ -47,14 +49,9 @@ static uint8_t failCount;
 static bool mpuReady;
 static bool bmpReady;
 
-/* Set while the radio scan runs. RTC memory survives a brownout or a crash,
- * so the next boot can tell that the scan is what reset the board and skip it
- * instead of resetting in a loop. */
 static RTC_NOINIT_ATTR uint32_t radioGuard;
 static const uint32_t RADIO_GUARD_BUSY = 0xB10C0DE5;
 static bool radioResetTheBoard;
-
-/* ---- reporting ---------------------------------------------------------- */
 
 static void printLine(const char* tag, const char* name, const char* fmt, va_list args) {
   char detail[200];
@@ -78,10 +75,33 @@ static void info(const char* name, const char* fmt, ...) {
   va_end(args);
 }
 
-/* ---- motors and supply -------------------------------------------------- */
+static const uint32_t MOTOR_PHASE_STEP = 256 / 4;
+static const ledc_mode_t MOTOR_PWM_MODE = LEDC_HIGH_SPEED_MODE;
+static const ledc_timer_t MOTOR_PWM_TIMER = LEDC_TIMER_0;
+
+static void motorsInit() {
+  ledc_timer_config_t timer = {};
+  timer.speed_mode = MOTOR_PWM_MODE;
+  timer.duty_resolution = (ledc_timer_bit_t)MOTOR_PWM_BITS;
+  timer.timer_num = MOTOR_PWM_TIMER;
+  timer.freq_hz = MOTOR_PWM_HZ;
+  timer.clk_cfg = LEDC_AUTO_CLK;
+  ledc_timer_config(&timer);
+  for (uint8_t i = 0; i < 4; i++) {
+    ledc_channel_config_t channel = {};
+    channel.gpio_num = MOTOR_PINS[i];
+    channel.speed_mode = MOTOR_PWM_MODE;
+    channel.channel = (ledc_channel_t)i;
+    channel.timer_sel = MOTOR_PWM_TIMER;
+    channel.duty = 0;
+    channel.hpoint = i * MOTOR_PHASE_STEP;
+    ledc_channel_config(&channel);
+  }
+}
 
 static void setMotor(uint8_t index, uint8_t duty) {
-  ledcWrite(index, duty);
+  ledc_set_duty_with_hpoint(MOTOR_PWM_MODE, (ledc_channel_t)index, duty, index * MOTOR_PHASE_STEP);
+  ledc_update_duty(MOTOR_PWM_MODE, (ledc_channel_t)index);
 }
 
 static uint32_t readSenseMilliVolts() {
@@ -91,18 +111,13 @@ static uint32_t readSenseMilliVolts() {
 }
 
 static float senseToBatteryVolts(uint32_t senseMilliVolts) {
-  return senseMilliVolts / 1000.0f * (BAT_DIVIDER_TOP_OHMS + BAT_DIVIDER_BOTTOM_OHMS) / BAT_DIVIDER_BOTTOM_OHMS;
+  return senseMilliVolts / 1000.0f * (BAT_DIVIDER_TOP_OHMS + BAT_DIVIDER_BOTTOM_OHMS) / BAT_DIVIDER_BOTTOM_OHMS * BAT_CALIBRATION;
 }
 
 static float readBatteryVolts() {
   return senseToBatteryVolts(readSenseMilliVolts());
 }
 
-/* Rough reading of the 3.3 V rail, which no ADC pin sees: the brownout
- * comparator of the ESP32 is stepped through its eight thresholds with its
- * interrupt masked, so that nothing resets. Returns the lowest threshold the
- * rail is under, or 0 when it is above all of them. The thresholds are only
- * good to about 0.1 V. */
 static const float BROWNOUT_LEVEL_VOLTS[8] = {2.43f, 2.48f, 2.58f, 2.62f, 2.67f, 2.70f, 2.77f, 2.80f};
 
 static float railCeilingVolts() {
@@ -177,27 +192,6 @@ static void testSupply() {
   info("motors", "gates held low, not exercised (m1..m4 with the battery connected)");
 }
 
-static void pulseMotor(uint8_t index) {
-  const uint32_t sense = readSenseMilliVolts();
-  const float volts = senseToBatteryVolts(sense);
-  if (sense >= SENSE_SATURATED_MILLIVOLTS) {
-    Serial.printf("motor %u: refused, the battery sense is saturated (IO34 at %u mV) so the "
-                  "supply cannot be identified.\n", index + 1, sense);
-    return;
-  }
-  if (volts < BATTERY_MIN_VOLTS || volts > BATTERY_MAX_VOLTS) {
-    Serial.printf("motor %u: refused, BAT+ is %.2f V. On USB the motor would draw through D6, "
-                  "connect the 2S pack first.\n", index + 1, volts);
-    return;
-  }
-  Serial.printf("motor %u: duty %u/255 for %u ms\n", index + 1, MOTOR_TEST_DUTY, MOTOR_TEST_MS);
-  setMotor(index, MOTOR_TEST_DUTY);
-  delay(MOTOR_TEST_MS);
-  setMotor(index, 0);
-}
-
-/* ---- I2C ---------------------------------------------------------------- */
-
 static bool i2cRead(uint8_t address, uint8_t reg, uint8_t* buffer, size_t length) {
   Wire.beginTransmission(address);
   Wire.write(reg);
@@ -215,7 +209,6 @@ static bool i2cWrite(uint8_t address, uint8_t reg, uint8_t value) {
 }
 
 static void testI2cBus() {
-  /* With the bus released both lines must sit high on the board pull-ups. */
   Wire.end();
   pinMode(PIN_I2C_SDA, INPUT);
   pinMode(PIN_I2C_SCL, INPUT);
@@ -238,13 +231,11 @@ static void testI2cBus() {
   info("i2c bus", "devices answering: %s", used ? found : "none");
 }
 
-/* ---- MPU-6050 ----------------------------------------------------------- */
-
 static const uint8_t MPU_REG_ACCEL_XOUT_H = 0x3B;
 static const uint8_t MPU_REG_PWR_MGMT_1 = 0x6B;
 static const uint8_t MPU_REG_WHO_AM_I = 0x75;
-static const float MPU_ACCEL_LSB_PER_G = 16384.0f; /* +-2 g, the reset default */
-static const float MPU_GYRO_LSB_PER_DPS = 131.0f;  /* +-250 deg/s, the reset default */
+static const float MPU_ACCEL_LSB_PER_G = 16384.0f;
+static const float MPU_GYRO_LSB_PER_DPS = 131.0f;
 
 struct ImuSample {
   float accelG[3];
@@ -275,7 +266,6 @@ static void testMpu6050() {
   }
   check(id == 0x68, "mpu6050", "WHO_AM_I 0x%02X (a genuine MPU-6050 answers 0x68)", id);
 
-  /* Reset, then leave sleep with the X gyro PLL as clock source. */
   i2cWrite(I2C_ADDR_MPU6050, MPU_REG_PWR_MGMT_1, 0x80);
   delay(100);
   if (!i2cWrite(I2C_ADDR_MPU6050, MPU_REG_PWR_MGMT_1, 0x01)) {
@@ -284,7 +274,6 @@ static void testMpu6050() {
   }
   delay(100);
 
-  /* Mean and spread of the six axes over half a second at rest. */
   const uint8_t sampleCount = 100;
   float sum[6] = {};
   float sumOfSquares[6] = {};
@@ -322,11 +311,9 @@ static void testMpu6050() {
   const float gravity = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
   check(gravity > 0.85f && gravity < 1.15f, "mpu6050 accel",
         "mean x %+.2f y %+.2f z %+.2f g, norm %.2f g (1 g expected at rest)", a[0], a[1], a[2], gravity);
-  /* The datasheet gives 400 ug/rtHz, a few mg RMS at full bandwidth. */
   const float accelNoise = fmaxf(noise[0], fmaxf(noise[1], noise[2]));
   check(accelNoise < 0.05f, "mpu6050 accel",
         "noise x %.3f y %.3f z %.3f g RMS (under 0.05 expected at rest)", noise[0], noise[1], noise[2]);
-  /* The datasheet allows a zero-rate offset of 20 deg/s. */
   const float gyroWorst = fmaxf(fabsf(g[0]), fmaxf(fabsf(g[1]), fabsf(g[2])));
   check(gyroWorst < 25.0f, "mpu6050 gyro",
         "mean x %+.1f y %+.1f z %+.1f deg/s (within 20 of zero expected at rest)", g[0], g[1], g[2]);
@@ -337,8 +324,6 @@ static void testMpu6050() {
   mpuReady = true;
 }
 
-/* ---- BMP280 ------------------------------------------------------------- */
-
 static const uint8_t BMP_REG_CALIB = 0x88;
 static const uint8_t BMP_REG_ID = 0xD0;
 static const uint8_t BMP_REG_RESET = 0xE0;
@@ -346,7 +331,6 @@ static const uint8_t BMP_REG_STATUS = 0xF3;
 static const uint8_t BMP_REG_CTRL_MEAS = 0xF4;
 static const uint8_t BMP_REG_PRESS_MSB = 0xF7;
 
-/* Address the sensor answered at, normally I2C_ADDR_BMP280. */
 static uint8_t bmpAddress = I2C_ADDR_BMP280;
 
 static struct {
@@ -356,10 +340,7 @@ static struct {
   int16_t p2, p3, p4, p5, p6, p7, p8, p9;
 } bmpCalib;
 
-/* One forced conversion, compensated with the floating point formulas of the
- * BMP280 datasheet (section 8.1). */
 static bool bmpMeasure(float* tempC, float* hectoPascals) {
-  /* Temperature x2, pressure x16, forced mode. */
   if (!i2cWrite(bmpAddress, BMP_REG_CTRL_MEAS, 0x55)) return false;
   uint8_t status = 0x08;
   for (uint8_t tries = 0; tries < 20 && (status & 0x08); tries++) {
@@ -370,7 +351,7 @@ static bool bmpMeasure(float* tempC, float* hectoPascals) {
   if (!i2cRead(bmpAddress, BMP_REG_PRESS_MSB, raw, sizeof(raw))) return false;
   const int32_t adcP = (int32_t)raw[0] << 12 | (int32_t)raw[1] << 4 | raw[2] >> 4;
   const int32_t adcT = (int32_t)raw[3] << 12 | (int32_t)raw[4] << 4 | raw[5] >> 4;
-  if (adcP == 0x80000 || adcT == 0x80000) return false; /* conversion skipped */
+  if (adcP == 0x80000 || adcT == 0x80000) return false;
 
   double var1 = (adcT / 16384.0 - bmpCalib.t1 / 1024.0) * bmpCalib.t2;
   double var2 = (adcT / 131072.0 - bmpCalib.t1 / 8192.0) * (adcT / 131072.0 - bmpCalib.t1 / 8192.0) * bmpCalib.t3;
@@ -398,13 +379,12 @@ static void testBmp280() {
   uint8_t id = 0;
   bmpAddress = I2C_ADDR_BMP280;
   if (!i2cRead(bmpAddress, BMP_REG_ID, &id, 1)) {
-    /* SDO selects the address: low gives 0x76, high gives 0x77. */
     bmpAddress = I2C_ADDR_BMP280 ^ 0x01;
     if (!i2cRead(bmpAddress, BMP_REG_ID, &id, 1)) {
       check(false, "bmp280", "no answer at 0x%02X", I2C_ADDR_BMP280);
       return;
     }
-    check(false, "bmp280", "answers at 0x%02X instead of 0x%02X: SDO is not held low (R9)",
+    check(false, "bmp280", "answers at 0x%02X instead of 0x%02X: check the SDO strap (R9)",
           bmpAddress, I2C_ADDR_BMP280);
   }
   check(id == 0x58, "bmp280", "chip id 0x%02X (BMP280 is 0x58, a BME280 would be 0x60)", id);
@@ -416,7 +396,6 @@ static void testBmp280() {
     check(false, "bmp280", "calibration read failed");
     return;
   }
-  /* The twelve words are little-endian and in the order of the struct. */
   uint16_t words[12];
   for (uint8_t i = 0; i < 12; i++) words[i] = c[2 * i] | c[2 * i + 1] << 8;
   bmpCalib.t1 = words[0];
@@ -443,8 +422,6 @@ static void testBmp280() {
   bmpReady = true;
 }
 
-/* ---- DWM1000 ------------------------------------------------------------ */
-
 static const uint8_t DW_REG_DEV_ID = 0x00;
 static const uint8_t DW_REG_EUI = 0x01;
 static const uint8_t DW_REG_PANADR = 0x03;
@@ -453,20 +430,15 @@ static const uint8_t DW_REG_SYS_STATUS = 0x0F;
 static const uint8_t DW_REG_GPIO = 0x26;
 static const uint8_t DW_SUB_GPIO_RAW = 0x28;
 static const uint8_t DW_REG_PMSC = 0x36;
-static const uint8_t DW_SUB_PMSC_CTRL0_BYTE2 = 0x02; /* bits 16 to 23 */
-static const uint8_t DW_PMSC_GPIO_CLOCK_ON = 0x03;   /* GPCE and GPRN */
+static const uint8_t DW_SUB_PMSC_CTRL0_BYTE2 = 0x02;
+static const uint8_t DW_PMSC_GPIO_CLOCK_ON = 0x03;
 static const uint32_t DW_DEVICE_ID = 0xDECA0130;
-static const uint32_t DW_MASKABLE_EVENTS = 0x3FF7FFFE; /* SYS_MASK without its reserved bits */
+static const uint32_t DW_MASKABLE_EVENTS = 0x3FF7FFFE;
 
-/* Until its PLL is locked the DW1000 accepts 3 MHz at most. */
 static const uint32_t DW_SPI_HZ = 2000000;
 static const SPISettings DW_SPI_SETTINGS(DW_SPI_HZ, MSBFIRST, DW_SPI_MODE);
-/* Settings every transfer uses: DW_SPI_SETTINGS unless the module only
- * answers in another SPI mode than DW_SPI_MODE. */
 static SPISettings dwSettings = DW_SPI_SETTINGS;
 
-/* "sub" is the sub-address inside the register file, under 128, or -1 for a
- * plain one byte header. */
 static void dwTransfer(uint8_t header, uint8_t* buffer, size_t length, bool write, int16_t sub = -1) {
   SPI.beginTransaction(dwSettings);
   digitalWrite(PIN_DW_SS, LOW);
@@ -495,10 +467,6 @@ static void dwWrite32(uint8_t reg, uint32_t value) {
   dwTransfer(0x80 | reg, b, sizeof(b), true);
 }
 
-/* A wrong DEV_ID is read again in the four SPI modes. The DW1000 latches its
- * mode at reset from two of its pins, GPIO5 (SPIPOL) and GPIO6 (SPIPHA), which
- * this board leaves open. Returns the mode that answers correctly and leaves
- * it selected, or -1 with DW_SPI_MODE selected. */
 static int8_t dwFindSpiMode() {
   static const uint8_t modes[4] = {SPI_MODE0, SPI_MODE1, SPI_MODE2, SPI_MODE3};
   int8_t working = -1;
@@ -521,8 +489,6 @@ static void testDw1000() {
   pinMode(PIN_DW_IRQ, INPUT_PULLDOWN);
   SPI.begin(PIN_SPI_SCK, PIN_SPI_MISO, PIN_SPI_MOSI, -1);
 
-  /* RSTN is open drain: pull it low, then release it and let the module
-   * raise it by itself. */
   digitalWrite(PIN_DW_RST, LOW);
   pinMode(PIN_DW_RST, OUTPUT);
   delay(2);
@@ -533,7 +499,6 @@ static void testDw1000() {
   check(resetHeld == LOW && resetReleased == HIGH, "dwm1000 rst",
         "RSTN reads %d while held, %d once released (0 then 1 expected)", resetHeld, resetReleased);
 
-  /* The header of this read is all zeroes, so it proves SCK, MISO and SS only. */
   dwSettings = DW_SPI_SETTINGS;
   const uint32_t deviceId = dwRead32(DW_REG_DEV_ID);
   if (deviceId == DW_DEVICE_ID) {
@@ -545,8 +510,6 @@ static void testDw1000() {
     info("dwm1000 id", "correct in SPI mode %d, not %u: SPIPOL=%d SPIPHA=%d latched at reset (GPIO5, GPIO6). "
          "The next checks use that mode", mode, DW_SPI_MODE, mode >> 1, mode & 1);
 
-    /* Level of the two strap pins right now, readable once the GPIO block of
-     * the DW1000 is clocked and out of reset. */
     uint8_t clocks = 0;
     dwTransfer(DW_REG_PMSC, &clocks, 1, false, DW_SUB_PMSC_CTRL0_BYTE2);
     clocks |= DW_PMSC_GPIO_CLOCK_ON;
@@ -558,7 +521,6 @@ static void testDw1000() {
          raw[0] >> 5 & 1, raw[0] >> 6 & 1, raw[1], raw[0]);
   }
 
-  /* A write read back proves MOSI as well. PANADR resets to all ones. */
   const uint32_t pattern = 0xC33C5AA5;
   dwWrite32(DW_REG_PANADR, pattern);
   const uint32_t readBack = dwRead32(DW_REG_PANADR);
@@ -570,7 +532,6 @@ static void testDw1000() {
   info("dwm1000", "EUI %02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
        eui[7], eui[6], eui[5], eui[4], eui[3], eui[2], eui[1], eui[0]);
 
-  /* Raise the interrupt line by unmasking an event that is already flagged. */
   const uint32_t status = dwRead32(DW_REG_SYS_STATUS);
   const uint32_t pending = status & DW_MASKABLE_EVENTS;
   if (pending == 0) {
@@ -589,8 +550,6 @@ static void testDw1000() {
         idle, raised, cleared, status);
 }
 
-/* ---- status LED --------------------------------------------------------- */
-
 static void testLed() {
   neopixelWrite(PIN_LED, LED_LEVEL, 0, 0);
   delay(500);
@@ -602,11 +561,6 @@ static void testLed() {
   info("led", "D5 was driven red, green, blue for 0.5 s each: check it by eye");
 }
 
-/* ---- radio -------------------------------------------------------------- */
-
-/* A Wi-Fi scan exercises the ESP32 radio and its antenna, and is the heaviest
- * load the board sees without motors, so the 3.3 V rail is watched while it
- * runs. */
 static void testRadio() {
   if (radioResetTheBoard) {
     radioResetTheBoard = false;
@@ -626,8 +580,6 @@ static void testRadio() {
     worstCeiling = fmaxf(worstCeiling, railCeilingVolts());
     delay(5);
     found = WiFi.scanComplete();
-    /* The core gives up after 6 s, which a full scan can exceed: once the
-     * scan has started, only the timeout of this loop ends the wait. */
     if (scanning && found == WIFI_SCAN_FAILED) found = WIFI_SCAN_RUNNING;
   }
   radioGuard = 0;
@@ -649,8 +601,6 @@ static void testRadio() {
   WiFi.mode(WIFI_OFF);
 }
 
-/* ---- sequencing --------------------------------------------------------- */
-
 static void runSelfTest() {
   checkCount = 0;
   failCount = 0;
@@ -665,9 +615,348 @@ static void runSelfTest() {
   testLed();
   testRadio();
   Serial.printf("==== result: %u checks, %u failed ====\n", checkCount, failCount);
-  Serial.println("commands: r = run again, m1..m4 = pulse a motor (battery required)");
+  Serial.println("commands: r = run again, m1..m4 [duty] = pulse a motor, ma [duty] = all four (duty 0..60, default 40),"
+                 " p = pwm phase check, t <duty> = thrust test, all four for 3 s (duty 0..128),"
+                 " to = take-off test, ramp until motion (motor average max 3.7 V). Battery required.");
   if (failCount == 0) neopixelWrite(PIN_LED, 0, LED_LEVEL, 0);
   else neopixelWrite(PIN_LED, LED_LEVEL, 0, 0);
+}
+
+struct ImuWindow {
+  uint32_t samples;
+  float mean[6];
+  float rms[6];
+  float minimum[6];
+  float maximum[6];
+  uint32_t batterySamples;
+  float batteryMeanVolts;
+  float batteryMinVolts;
+};
+
+static ImuWindow sampleImu(uint32_t durationMs) {
+  ImuWindow w = {};
+  for (uint8_t i = 0; i < 6; i++) {
+    w.minimum[i] = 1e9f;
+    w.maximum[i] = -1e9f;
+  }
+  w.batteryMinVolts = 1e9f;
+  double sum[6] = {};
+  double sumOfSquares[6] = {};
+  double batterySum = 0.0;
+  const uint32_t start = millis();
+  while (millis() - start < durationMs) {
+    const float volts = senseToBatteryVolts(analogReadMilliVolts(PIN_BAT_LEVEL));
+    batterySum += volts;
+    w.batteryMinVolts = fminf(w.batteryMinVolts, volts);
+    w.batterySamples++;
+
+    uint8_t raw[14];
+    if (!mpuReady || !mpuReadRaw(raw)) continue;
+    const ImuSample s = mpuConvert(raw);
+    const float v[6] = {s.gyroDps[0], s.gyroDps[1], s.gyroDps[2], s.accelG[0], s.accelG[1], s.accelG[2]};
+    for (uint8_t i = 0; i < 6; i++) {
+      sum[i] += v[i];
+      sumOfSquares[i] += (double)v[i] * v[i];
+      w.minimum[i] = fminf(w.minimum[i], v[i]);
+      w.maximum[i] = fmaxf(w.maximum[i], v[i]);
+    }
+    w.samples++;
+  }
+  for (uint8_t i = 0; i < 6; i++) {
+    if (w.samples == 0) break;
+    w.mean[i] = sum[i] / w.samples;
+    const double variance = sumOfSquares[i] / w.samples - (double)w.mean[i] * w.mean[i];
+    w.rms[i] = variance > 0.0 ? sqrt(variance) : 0.0f;
+  }
+  w.batteryMeanVolts = w.batterySamples ? batterySum / w.batterySamples : 0.0f;
+  return w;
+}
+
+static void printImuWindow(const char* label, const ImuWindow& w) {
+  Serial.printf("  %-6s BAT+ mean %.2f V min %.2f V (%u reads)", label, w.batteryMeanVolts, w.batteryMinVolts,
+                w.batterySamples);
+  if (w.samples == 0) {
+    Serial.println(" | no IMU data");
+    return;
+  }
+  Serial.printf(" | gyro rms %5.1f %5.1f %5.1f p-p %5.1f %5.1f %5.1f deg/s | acc rms %.3f %.3f %.3f g\n",
+                w.rms[0], w.rms[1], w.rms[2],
+                w.maximum[0] - w.minimum[0], w.maximum[1] - w.minimum[1], w.maximum[2] - w.minimum[2],
+                w.rms[3], w.rms[4], w.rms[5]);
+}
+
+static bool motorSupplyOk(const char* name) {
+  const uint32_t sense = readSenseMilliVolts();
+  const float volts = senseToBatteryVolts(sense);
+  if (sense >= SENSE_SATURATED_MILLIVOLTS) {
+    Serial.printf("%s: refused, the battery sense is saturated (IO34 at %u mV) so the "
+                  "supply cannot be identified.\n", name, sense);
+    return false;
+  }
+  if (volts < BATTERY_MIN_VOLTS || volts > BATTERY_MAX_VOLTS) {
+    Serial.printf("%s: refused, BAT+ is %.2f V. On USB the motor would draw through D6, "
+                  "connect the 2S pack first.\n", name, volts);
+    return false;
+  }
+  return true;
+}
+
+static float measurePwmFraction(uint32_t hpoint, uint32_t duty) {
+  ledc_set_duty_with_hpoint(MOTOR_PWM_MODE, PWM_CHECK_CHANNEL, duty, hpoint);
+  ledc_update_duty(MOTOR_PWM_MODE, PWM_CHECK_CHANNEL);
+  delay(2);
+  const uint32_t reads = 200000;
+  uint32_t high = 0;
+  for (uint32_t i = 0; i < reads; i++) {
+    for (volatile uint32_t k = esp_random() & 0x1F; k; k--) {
+    }
+    if (REG_READ(GPIO_IN_REG) & (1UL << PWM_CHECK_PIN)) high++;
+  }
+  return (float)high / reads;
+}
+
+static void checkPwmPhase() {
+  ledc_channel_config_t channel = {};
+  channel.gpio_num = PWM_CHECK_PIN;
+  channel.speed_mode = MOTOR_PWM_MODE;
+  channel.channel = PWM_CHECK_CHANNEL;
+  channel.timer_sel = MOTOR_PWM_TIMER;
+  channel.duty = 0;
+  channel.hpoint = 0;
+  ledc_channel_config(&channel);
+  PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[PWM_CHECK_PIN]);
+
+  Serial.printf("pwm phase check on IO%u (no motor driven), expected = duty/256\n", PWM_CHECK_PIN);
+  const uint32_t hpoints[] = {0, 192};
+  const uint32_t duties[] = {30, 64, 100, 128, 200};
+  bool wraps = true;
+  for (uint32_t hpoint : hpoints) {
+    for (uint32_t duty : duties) {
+      const float measured = measurePwmFraction(hpoint, duty);
+      const float expected = duty / 256.0f;
+      const bool ok = fabsf(measured - expected) < 0.02f;
+      if (!ok) wraps = false;
+      Serial.printf("  hpoint %3u duty %3u: measured %5.1f %%, expected %5.1f %% %s\n", hpoint, duty,
+                    measured * 100.0f, expected * 100.0f, ok ? "ok" : "MISMATCH");
+    }
+  }
+  ledc_stop(MOTOR_PWM_MODE, PWM_CHECK_CHANNEL, 0);
+  gpio_reset_pin((gpio_num_t)PWM_CHECK_PIN);
+  Serial.printf("pwm phase check: %s\n", wraps ? "an on-time past the period end wraps, staggering is safe at any duty"
+                                               : "on-time does NOT wrap, the staggered phases cut the duty");
+}
+
+static void thrustTest(uint8_t duty) {
+  if (!motorSupplyOk("thrust")) return;
+  if (duty > THRUST_MAX_DUTY) duty = THRUST_MAX_DUTY;
+  const float restVolts = readBatteryVolts();
+  Serial.printf("thrust: ramp to duty %u/255 (about %.2f V average) in %u ms, hold %u ms. Send any key to stop.\n",
+                duty, restVolts * duty / 255.0f, THRUST_RAMP_MS, THRUST_HOLD_MS);
+  while (Serial.available()) Serial.read();
+  bool aborted = false;
+  const uint32_t rampStart = millis();
+  while (!aborted) {
+    const uint32_t elapsed = millis() - rampStart;
+    if (elapsed >= THRUST_RAMP_MS) break;
+    const uint8_t step = (uint8_t)(duty * elapsed / THRUST_RAMP_MS);
+    for (uint8_t i = 0; i < 4; i++) setMotor(i, step);
+    delay(10);
+    aborted = Serial.available() > 0;
+  }
+  for (uint8_t i = 0; i < 4 && !aborted; i++) setMotor(i, duty);
+
+  double batterySum = 0.0;
+  float batteryMin = 1e9f;
+  float gyroRmsWorst = 0.0f;
+  uint32_t windows = 0;
+  const uint32_t holdStart = millis();
+  while (!aborted && millis() - holdStart < THRUST_HOLD_MS) {
+    const ImuWindow w = sampleImu(100);
+    batterySum += w.batteryMeanVolts;
+    batteryMin = fminf(batteryMin, w.batteryMinVolts);
+    gyroRmsWorst = fmaxf(gyroRmsWorst, fmaxf(w.rms[0], fmaxf(w.rms[1], w.rms[2])));
+    windows++;
+    aborted = Serial.available() > 0;
+  }
+  for (uint8_t i = 0; i < 4; i++) setMotor(i, 0);
+  if (aborted) {
+    Serial.println("thrust: STOPPED by a key press");
+    return;
+  }
+  const float meanVolts = windows ? batterySum / windows : 0.0f;
+  Serial.printf("thrust: done | BAT+ rest %.2f V, under load mean %.2f V min %.2f V (sag %.2f V)"
+                " | motor average %.2f V | worst gyro rms %.1f deg/s\n",
+                restVolts, meanVolts, batteryMin, restVolts - meanVolts, meanVolts * duty / 255.0f, gyroRmsWorst);
+}
+
+static const uint8_t MPU_REG_CONFIG = 0x1A;
+static const uint8_t MPU_REG_GYRO_CONFIG = 0x1B;
+static const uint8_t MPU_REG_ACCEL_CONFIG = 0x1C;
+static const uint8_t MPU_DLPF_44HZ = 0x03;
+static const uint8_t MPU_GYRO_1000DPS = 0x10;
+static const uint8_t MPU_ACCEL_8G = 0x10;
+static const float MPU_1000DPS_LSB = 32.8f;
+static const float MPU_8G_LSB = 4096.0f;
+
+static void mpuSetFlightRanges(bool on) {
+  i2cWrite(I2C_ADDR_MPU6050, MPU_REG_CONFIG, on ? MPU_DLPF_44HZ : 0x00);
+  i2cWrite(I2C_ADDR_MPU6050, MPU_REG_GYRO_CONFIG, on ? MPU_GYRO_1000DPS : 0x00);
+  i2cWrite(I2C_ADDR_MPU6050, MPU_REG_ACCEL_CONFIG, on ? MPU_ACCEL_8G : 0x00);
+  delay(50);
+}
+
+static bool mpuReadFlight(float gyroDps[3], float accelG[3]) {
+  uint8_t raw[14];
+  if (!mpuReadRaw(raw)) return false;
+  for (uint8_t axis = 0; axis < 3; axis++) {
+    accelG[axis] = (int16_t)(raw[2 * axis] << 8 | raw[2 * axis + 1]) / MPU_8G_LSB;
+    gyroDps[axis] = (int16_t)(raw[8 + 2 * axis] << 8 | raw[9 + 2 * axis]) / MPU_1000DPS_LSB;
+  }
+  return true;
+}
+
+static void takeoffTest() {
+  if (!motorSupplyOk("takeoff")) return;
+  if (!mpuReady) {
+    Serial.println("takeoff: refused, the MPU-6050 is not ready");
+    return;
+  }
+  const float restVolts = readBatteryVolts();
+  uint8_t maxDuty = (uint8_t)fminf(TAKEOFF_MAX_DUTY, floorf(TAKEOFF_MAX_MOTOR_VOLTS / restVolts * 255.0f));
+
+  mpuSetFlightRanges(true);
+  float bias[3] = {};
+  float gravity[3] = {};
+  uint32_t n = 0;
+  const uint32_t refStart = millis();
+  while (millis() - refStart < 500) {
+    float g[3], a[3];
+    if (!mpuReadFlight(g, a)) continue;
+    for (uint8_t i = 0; i < 3; i++) {
+      bias[i] += g[i];
+      gravity[i] += a[i];
+    }
+    n++;
+  }
+  if (n < 50) {
+    mpuSetFlightRanges(false);
+    Serial.println("takeoff: refused, too few IMU samples at rest");
+    return;
+  }
+  for (uint8_t i = 0; i < 3; i++) {
+    bias[i] /= n;
+    gravity[i] /= n;
+  }
+
+  Serial.printf("takeoff: BAT+ rest %.2f V, ramp duty %u -> %u (motor average max %.2f V), +1 every %u ms. "
+                "Stops on motion or any key.\n", restVolts, TAKEOFF_START_DUTY, maxDuty,
+                restVolts * maxDuty / 255.0f, TAKEOFF_STEP_MS);
+  while (Serial.available()) Serial.read();
+
+  float gyroF[3] = {0, 0, 0};
+  float accelF[3] = {gravity[0], gravity[1], gravity[2]};
+  float angle[2] = {0, 0};
+  float peakGyro = 0, peakTilt = 0, peakAccel = 0;
+  const char* reason = nullptr;
+  char detail[96] = "";
+  uint8_t duty = TAKEOFF_START_DUTY;
+  uint32_t lastStep = millis();
+  uint32_t topReached = 0;
+  uint32_t lastSampleUs = micros();
+  double batterySum = 0;
+  uint32_t batteryCount = 0;
+  float batteryMin = 1e9f;
+  for (uint8_t i = 0; i < 4; i++) setMotor(i, duty);
+  const uint32_t start = millis();
+
+  while (reason == nullptr) {
+    if (Serial.available()) {
+      reason = "key pressed";
+      break;
+    }
+    const uint32_t now = millis();
+    if (duty < maxDuty && now - lastStep >= TAKEOFF_STEP_MS) {
+      duty++;
+      lastStep = now;
+      for (uint8_t i = 0; i < 4; i++) setMotor(i, duty);
+      if (duty == maxDuty) topReached = now;
+    }
+    if (topReached && now - topReached >= TAKEOFF_HOLD_MS) {
+      reason = "top reached, nothing moved";
+      break;
+    }
+
+    const float volts = senseToBatteryVolts(analogReadMilliVolts(PIN_BAT_LEVEL));
+    batterySum += volts;
+    batteryCount++;
+    batteryMin = fminf(batteryMin, volts);
+
+    float g[3], a[3];
+    if (!mpuReadFlight(g, a)) continue;
+    const uint32_t us = micros();
+    const float dt = (us - lastSampleUs) * 1e-6f;
+    lastSampleUs = us;
+    const float k = fminf(1.0f, dt / 0.020f);
+    float accelDelta = 0;
+    for (uint8_t i = 0; i < 3; i++) {
+      gyroF[i] += k * ((g[i] - bias[i]) - gyroF[i]);
+      accelF[i] += k * (a[i] - accelF[i]);
+      accelDelta += (accelF[i] - gravity[i]) * (accelF[i] - gravity[i]);
+    }
+    accelDelta = sqrtf(accelDelta);
+    angle[0] += gyroF[0] * dt;
+    angle[1] += gyroF[1] * dt;
+
+    const float gyroWorst = fmaxf(fabsf(gyroF[0]), fmaxf(fabsf(gyroF[1]), fabsf(gyroF[2])));
+    const float tiltWorst = fmaxf(fabsf(angle[0]), fabsf(angle[1]));
+    peakGyro = fmaxf(peakGyro, gyroWorst);
+    peakTilt = fmaxf(peakTilt, tiltWorst);
+    peakAccel = fmaxf(peakAccel, accelDelta);
+    if (gyroWorst > TAKEOFF_GYRO_DPS) {
+      reason = "rotation";
+      snprintf(detail, sizeof(detail), "gyro %+.0f %+.0f %+.0f deg/s", gyroF[0], gyroF[1], gyroF[2]);
+    } else if (tiltWorst > TAKEOFF_TILT_DEG) {
+      reason = "tilt";
+      snprintf(detail, sizeof(detail), "roll %+.1f pitch %+.1f deg", angle[0], angle[1]);
+    } else if (accelDelta > TAKEOFF_ACCEL_G) {
+      reason = "acceleration";
+      snprintf(detail, sizeof(detail), "accel change %.2f g (x %+.2f y %+.2f z %+.2f)", accelDelta,
+               accelF[0] - gravity[0], accelF[1] - gravity[1], accelF[2] - gravity[2]);
+    }
+  }
+  for (uint8_t i = 0; i < 4; i++) setMotor(i, 0);
+  const uint32_t elapsed = millis() - start;
+  mpuSetFlightRanges(false);
+
+  const float meanVolts = batteryCount ? batterySum / batteryCount : 0.0f;
+  Serial.printf("takeoff: STOP at duty %u/255 after %u ms, reason: %s%s%s\n", duty, elapsed, reason,
+                detail[0] ? ", " : "", detail);
+  Serial.printf("  BAT+ under load mean %.2f V min %.2f V | motor average at stop about %.2f V\n", meanVolts,
+                batteryMin, meanVolts * duty / 255.0f);
+  Serial.printf("  peaks: filtered gyro %.1f deg/s, tilt %.1f deg, accel change %.3f g\n", peakGyro, peakTilt,
+                peakAccel);
+}
+
+static void pulseMotors(uint8_t mask, uint8_t duty) {
+  char name[16];
+  if (mask == 0x0F) snprintf(name, sizeof(name), "motors 1-4");
+  else snprintf(name, sizeof(name), "motor %u", __builtin_ctz(mask) + 1);
+  if (!motorSupplyOk(name)) return;
+  const float volts = readBatteryVolts();
+  if (duty > MOTOR_TEST_MAX_DUTY) duty = MOTOR_TEST_MAX_DUTY;
+  Serial.printf("%s: duty %u/255 (about %.2f V average) for %u ms\n", name, duty,
+                volts * duty / 255.0f, MOTOR_TEST_MS);
+  const ImuWindow before = sampleImu(300);
+  for (uint8_t i = 0; i < 4; i++) {
+    if (mask & (1 << i)) setMotor(i, duty);
+  }
+  delay(MOTOR_SPINUP_MS);
+  const ImuWindow during = sampleImu(MOTOR_TEST_MS - MOTOR_SPINUP_MS);
+  for (uint8_t i = 0; i < 4; i++) setMotor(i, 0);
+  printImuWindow("before", before);
+  printImuWindow("during", during);
+  Serial.printf("  sag mean %.2f V, worst %.2f V\n", before.batteryMeanVolts - during.batteryMeanVolts,
+                before.batteryMeanVolts - during.batteryMinVolts);
 }
 
 static void printLiveValues() {
@@ -691,20 +980,25 @@ static void printLiveValues() {
 static void handleCommand(const String& command) {
   if (command == "r") {
     runSelfTest();
-  } else if (command.length() == 2 && command[0] == 'm' && command[1] >= '1' && command[1] <= '4') {
-    pulseMotor(command[1] - '1');
+  } else if (command.length() >= 2 && command[0] == 'm' &&
+             ((command[1] >= '1' && command[1] <= '4') || command[1] == 'a') &&
+             (command.length() == 2 || command[2] == ' ')) {
+    const long duty = command.length() > 2 ? command.substring(3).toInt() : MOTOR_TEST_DUTY;
+    const uint8_t mask = command[1] == 'a' ? 0x0F : (uint8_t)(1 << (command[1] - '1'));
+    pulseMotors(mask, (uint8_t)constrain(duty, 0L, (long)MOTOR_TEST_MAX_DUTY));
+  } else if (command == "to") {
+    takeoffTest();
+  } else if (command == "p") {
+    checkPwmPhase();
+  } else if (command.startsWith("t ")) {
+    thrustTest((uint8_t)constrain(command.substring(2).toInt(), 0L, (long)THRUST_MAX_DUTY));
   } else if (command.length() > 0) {
-    Serial.printf("unknown command \"%s\" (r, m1..m4)\n", command.c_str());
+    Serial.printf("unknown command \"%s\" (r, m1..m4 [duty], ma [duty], p, t <duty>, to)\n", command.c_str());
   }
 }
 
 void setup() {
-  /* Motors first, so the gates are driven low as early as possible. */
-  for (uint8_t i = 0; i < 4; i++) {
-    ledcSetup(i, MOTOR_PWM_HZ, MOTOR_PWM_BITS);
-    ledcAttachPin(MOTOR_PINS[i], i);
-    setMotor(i, 0);
-  }
+  motorsInit();
 
   radioResetTheBoard = radioGuard == RADIO_GUARD_BUSY && esp_reset_reason() != ESP_RST_POWERON;
   radioGuard = 0;

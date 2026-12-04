@@ -13,6 +13,7 @@
 #include <DW1000NgUtils.hpp>
 
 #include "config.h"
+#include "identity.h"
 #include "uwb_profile.h"
 
 static const char *TAG = "RANGING";
@@ -21,7 +22,6 @@ static const char *TAG = "RANGING";
 static void ranging_tx_probe(void);
 #endif
 
-/* Anchors must let blink frames through, they carry no destination address. */
 static frame_filtering_configuration_t ANCHOR_FRAME_FILTER = {
     false,
     false,
@@ -30,15 +30,13 @@ static frame_filtering_configuration_t ANCHOR_FRAME_FILTER = {
     false,
     false,
     false,
-    true /* allow blink frames */
+    true
 };
 
 static uint16_t s_antenna_delay;
 
-/* --------------------------------------------------------- tag registry -- */
-
 typedef struct {
-    byte eui[8]; /* as carried in the blink frame, least significant byte first */
+    byte eui[8];
     uint16_t address;
     bool used;
     bool reported;
@@ -48,18 +46,11 @@ static tag_slot_t s_tags[RANGING_MAX_TAGS];
 
 static void eui_to_hex(const byte eui[8], char out[RANGING_EUI_HEX_LEN])
 {
-    /* print most significant byte first, the order EUIs are usually written in */
     for (int i = 0; i < 8; i++) {
         snprintf(out + i * 2, 3, "%02x", eui[7 - i]);
     }
 }
 
-#if ANCHOR_IS_MAIN
-/**
- * Short addresses are handed out sequentially and kept for as long as the anchor
- * runs, so a tag keeps the same address across blinks and every anchor in the
- * chain reports measurements under the same identity.
- */
 static uint16_t assign_short_address(const byte eui[8])
 {
     for (int i = 0; i < RANGING_MAX_TAGS; i++) {
@@ -83,8 +74,6 @@ static uint16_t assign_short_address(const byte eui[8])
     return s_tags[0].address;
 }
 
-#endif
-
 bool ranging_take_new_tag(ranging_tag_t *out)
 {
     for (int i = 0; i < RANGING_MAX_TAGS; i++) {
@@ -98,10 +87,13 @@ bool ranging_take_new_tag(ranging_tag_t *out)
     return false;
 }
 
-/* ------------------------------------------------------------- filtering -- */
+void ranging_reannounce_tags(void)
+{
+    for (int i = 0; i < RANGING_MAX_TAGS; i++) {
+        s_tags[i].reported = false;
+    }
+}
 
-/* A single multipath reflection can add meters to one exchange, so report the
-   median of the last few rather than the raw value. */
 #define RANGING_WINDOW 5
 
 typedef struct {
@@ -159,8 +151,6 @@ static double filter_push(uint16_t address, double range)
     return median_of(filter->samples, filter->count);
 }
 
-/* ------------------------------------------------------------------ init -- */
-
 void ranging_set_antenna_delay(uint16_t antenna_delay)
 {
     s_antenna_delay = antenna_delay;
@@ -179,21 +169,18 @@ void ranging_init(uint16_t antenna_delay)
     DW1000Ng::applyConfiguration(UWB_RADIO_CONFIG);
     DW1000Ng::enableFrameFiltering(ANCHOR_FRAME_FILTER);
 
-    /* EUI from the wifi MAC so every anchor is unique without hand editing */
     uint8_t mac[6];
     ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
     byte eui[8] = {mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0x00, 0x01};
     DW1000Ng::setEUI(eui);
 
-    /* Without these an anchor blocks forever waiting for a frame that a tag
-       walking out of range will never send. They scale with the airtime of a
-       frame, so they come from the profile. */
     DW1000Ng::setPreambleDetectionTimeout(UWB_PREAMBLE_DETECTION_TIMEOUT);
     DW1000Ng::setSfdDetectionTimeout(UWB_SFD_DETECTION_TIMEOUT);
     DW1000Ng::setReceiveFrameWaitTimeoutPeriod(UWB_RECEIVE_FRAME_TIMEOUT_US);
 
+    const identity_t *identity = identity_get();
     DW1000Ng::setNetworkId(RTLS_APP_ID);
-    DW1000Ng::setDeviceAddress(ANCHOR_ADDRESS);
+    DW1000Ng::setDeviceAddress(identity->address);
 
     ranging_set_antenna_delay(antenna_delay);
 
@@ -213,23 +200,15 @@ void ranging_init(uint16_t antenna_delay)
     ranging_tx_probe();
 #endif
 
-#if ANCHOR_IS_MAIN
-    ESP_LOGI(TAG, "main anchor %d, hands the tag over to anchor %d", ANCHOR_ADDRESS, ANCHOR_NEXT_ADDRESS);
-#elif ANCHOR_NEXT_ADDRESS
-    ESP_LOGI(TAG, "anchor %d, hands the tag over to anchor %d", ANCHOR_ADDRESS, ANCHOR_NEXT_ADDRESS);
-#else
-    ESP_LOGI(TAG, "anchor %d, last of the chain", ANCHOR_ADDRESS);
-#endif
+    if (identity->next != 0) {
+        ESP_LOGI(TAG, "%sanchor %u, hands the tag over to anchor %u", identity->main ? "main " : "",
+                 identity->address, identity->next);
+    } else {
+        ESP_LOGI(TAG, "%sanchor %u, last of the chain", identity->main ? "main " : "", identity->address);
+    }
 }
 
 #ifdef RANGING_TX_PROBE
-/* ------------------------------------------------------ transmit probe -- */
-/* Diagnostic build only. v1 showed that a lone immediate TX right after init
-   always goes out, yet the real poll fails with HPDWARN about half the time
-   and every TX reports done in ~100 us, which no 2048 symbol preamble can do.
-   v2 measures instead of assuming: raw register readback, TX bursts at two
-   SPI clocks to expose a marginal bus, and TX issued while the receiver is
-   still armed, which is the state the main loop is actually in. */
 
 #include <DW1000NgRegisters.hpp>
 #include <SPIporting.hpp>
@@ -252,7 +231,6 @@ static void probe_clear_status(void)
     DW1000Ng::writeRegisterRaw(SYS_STATUS, NO_SUB, all, 5);
 }
 
-/* One immediate TX. True if TXFRS arrived within 50 ms; dumps the chip on failure. */
 static bool probe_one_tx(int64_t *dur_us, bool dump_on_fail)
 {
     byte payload[10] = {0x41, 0x88, 0x00, 0x9A, 0x60, 0x02, 0x00, ANCHOR_ADDRESS, 0x00, 0x21};
@@ -261,7 +239,7 @@ static bool probe_one_tx(int64_t *dur_us, bool dump_on_fail)
     const int64_t t0 = esp_timer_get_time();
     DW1000Ng::startTransmit();
     byte ctrl[4] = {0};
-    DW1000Ng::readRegisterRaw(SYS_CTRL, NO_SUB, ctrl, 4);   /* what the chip actually latched */
+    DW1000Ng::readRegisterRaw(SYS_CTRL, NO_SUB, ctrl, 4);
 
     bool done = false;
     while (esp_timer_get_time() - t0 < 50000) {
@@ -287,7 +265,7 @@ static void probe_burst(const char *label, int n, bool rx_first, bool trxoff_bef
     for (int i = 0; i < n; i++) {
         if (rx_first) {
             DW1000Ng::startReceive();
-            delay(20);                       /* long enough for RXPTO to fire and RXAUTR to re-arm */
+            delay(20);
             if (trxoff_before_tx) DW1000Ng::forceTRxOff();
         }
         int64_t d = 0;
@@ -331,37 +309,25 @@ static void ranging_tx_probe(void)
 }
 #endif
 
-/* ---------------------------------------------------------- self survey -- */
-
-static const uint16_t s_peers[] = ANCHOR_PEERS;
-static const size_t s_peer_count = sizeof(s_peers) / sizeof(s_peers[0]);
 static size_t s_next_peer = 0;
 static int64_t s_next_survey_us = 0;
 static uint32_t s_survey_attempts = 0;
 static uint32_t s_survey_answers = 0;
 
-/**
- * Plays tag towards one peer. The peer is the one that computes and reports the
- * distance, so there is nothing to return: this side only pays the air time.
- */
 static void survey_next_peer(void)
 {
-    /* The peer list gets copied from board to board, so tolerate this anchor's
-       own address being left in it. Talking to yourself costs a full receive
-       timeout and can never succeed. */
-    for (size_t tried = 0; tried < s_peer_count; tried++) {
-        const uint16_t peer = s_peers[s_next_peer];
-        s_next_peer = (s_next_peer + 1) % s_peer_count;
+    const identity_t *identity = identity_get();
 
-        if (peer == ANCHOR_ADDRESS) {
+    for (size_t tried = 0; tried < identity->peer_count; tried++) {
+        const uint16_t peer = identity->peers[s_next_peer];
+        s_next_peer = (s_next_peer + 1) % identity->peer_count;
+
+        if (peer == identity->address) {
             continue;
         }
 
         const RangeResult result = DW1000NgRTLS::tagRangeSingle(peer, UWB_FINAL_MESSAGE_DELAY_US);
 
-        /* The peer is the one that ends up with the distance, so this side only
-           learns whether the exchange completed. Logged at INFO because a
-           survey that never completes is otherwise completely silent. */
         s_survey_attempts++;
         if (result.success) {
             s_survey_answers++;
@@ -369,39 +335,31 @@ static void survey_next_peer(void)
         ESP_LOGI(TAG, "survey anchor %u: %s (%lu answered of %lu)", peer,
                  result.success ? "ok" : "no answer",
                  (unsigned long)s_survey_answers, (unsigned long)s_survey_attempts);
-        /* result.next points further down the chain; ignore it, the peer list
-           says who to talk to. */
         return;
     }
 }
 
 static bool survey_due(void)
 {
-    if (s_peer_count == 0) {
+    const size_t peer_count = identity_get()->peer_count;
+    if (peer_count == 0) {
         return false;
     }
     const int64_t now = esp_timer_get_time();
     if (now < s_next_survey_us) {
         return false;
     }
-    /* spread the peers over the period so a full round takes one period */
-    s_next_survey_us = now + (int64_t)ANCHOR_SURVEY_PERIOD_MS * 1000 / (int64_t)s_peer_count;
+    s_next_survey_us = now + (int64_t)ANCHOR_SURVEY_PERIOD_MS * 1000 / (int64_t)peer_count;
     return true;
 }
 
-/* ------------------------------------------------------------------ poll -- */
-
-/**
- * The last anchor of the chain tells the tag to go back to blinking, every other
- * one points it at its successor.
- */
 static RangeAcceptResult accept_range(void)
 {
-#if ANCHOR_NEXT_ADDRESS
-    return DW1000NgRTLS::anchorRangeAccept(NextActivity::RANGING_CONFIRM, ANCHOR_NEXT_ADDRESS);
-#else
+    const uint16_t next = identity_get()->next;
+    if (next != 0) {
+        return DW1000NgRTLS::anchorRangeAccept(NextActivity::RANGING_CONFIRM, next);
+    }
     return DW1000NgRTLS::anchorRangeAccept(NextActivity::ACTIVITY_FINISHED, TAG_BLINK_RATE_MS);
-#endif
 }
 
 static bool publish(const RangeAcceptResult &result, ranging_measure_t *out)
@@ -411,16 +369,13 @@ static bool publish(const RangeAcceptResult &result, ranging_measure_t *out)
     }
 
     out->tag_address = result.tag_address;
-    /* Short addresses below RANGING_FIRST_TAG_ADDRESS belong to anchors, so a
-       measurement against one of those is a self survey leg. */
     out->is_anchor = result.tag_address < RANGING_FIRST_TAG_ADDRESS;
     out->raw_range = result.range;
     out->range = filter_push(result.tag_address, result.range);
     out->rx_power = DW1000Ng::getReceivePower();
     out->fp_power = DW1000Ng::getFirstPathPower();
-    /* Decawave APS006: a gap above ~6 dB between total and first path power
-       means the direct path is attenuated, so the range reads long. */
     out->line_of_sight = (out->rx_power - out->fp_power) < 6.0f;
+    out->has_telemetry = uwb_telemetry_decode(result.payload, result.payload_len, &out->telemetry);
     return true;
 }
 
@@ -431,9 +386,10 @@ bool ranging_poll(ranging_measure_t *out)
         return false;
     }
 
-#if ANCHOR_IS_MAIN
-    /* The main anchor is the one tags blink at. It answers with the short
-       address the tag will use for the rest of the chain. */
+    if (!identity_get()->main) {
+        return publish(accept_range(), out);
+    }
+
     if (!DW1000NgRTLS::receiveFrame()) {
         return false;
     }
@@ -446,8 +402,6 @@ bool ranging_poll(ranging_measure_t *out)
     DW1000Ng::getReceivedData(frame, len);
 
     if (frame[0] != BLINK) {
-        /* A poll outside the blink flow comes from a peer anchor running its
-           own survey. Answer it, nobody else will. */
         if (frame[9] == RANGING_TAG_POLL) {
             return publish(DW1000NgRTLS::anchorCompletePoll(frame, len, NextActivity::ACTIVITY_FINISHED,
                                                             TAG_BLINK_RATE_MS),
@@ -466,9 +420,4 @@ bool ranging_poll(ranging_measure_t *out)
     DW1000NgRTLS::waitForTransmission();
 
     return publish(accept_range(), out);
-#else
-    /* Secondary anchors are handed the tag by the previous one and go straight
-       into the poll exchange. */
-    return publish(accept_range(), out);
-#endif
 }

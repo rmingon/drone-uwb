@@ -11,15 +11,15 @@ WiFiUDP udp;
 char incomingPacket[512];
 
 struct Kalman {
-  float Q_angle;    // Process noise variance for angle
-  float Q_bias;     // Process noise variance for gyro bias
-  float R_measure;  // Measurement noise variance
+  float Q_angle;
+  float Q_bias;
+  float R_measure;
 
-  float angle;      // Filtered angle
-  float bias;       // Estimated gyro bias
-  float rate;       // Unbiased angular rate
+  float angle;
+  float bias;
+  float rate;
 
-  float P[2][2];    // Error covariance matrix
+  float P[2][2];
 };
 
 void initKalman(Kalman &kf, float Q_angle, float Q_bias, float R_measure) {
@@ -65,34 +65,22 @@ float getKalmanAngle(Kalman &kf, float newAngle, float newRate, float dt) {
   return kf.angle;
 }
 
-// ------------------------------------------------------------------
-// PID GAINS (TUNE FOR YOUR DRONE)
-// ------------------------------------------------------------------
 float Kp_roll  = 1.0f, Ki_roll  = 0.02f, Kd_roll  = 0.05f;
 float Kp_pitch = 1.0f, Ki_pitch = 0.02f, Kd_pitch = 0.05f;
 float Kp_yaw   = 1.0f, Ki_yaw   = 0.02f, Kd_yaw   = 0.05f;
 
-// ------------------------------------------------------------------
-// PID STATE
-// ------------------------------------------------------------------
 float errorRoll, errorPitch, errorYaw;
 float prevErrorRoll  = 0, prevErrorPitch  = 0, prevErrorYaw  = 0;
 float integralRoll   = 0, integralPitch   = 0, integralYaw   = 0;
 
-// ------------------------------------------------------------------
-// SETPOINTS (Degrees). 0 means level. Could be from RC inputs.
-// ------------------------------------------------------------------
 float rollSetpoint   = 0.0f;
 float pitchSetpoint  = 0.0f;
 float yawSetpoint    = 0.0f;
 
-// ------------------------------------------------------------------
-// MOTOR OUTPUTS
-// ------------------------------------------------------------------
-const int motorPin1 = 26;   // front-right OK
-const int motorPin2 = 25;   // front-left
-const int motorPin3 = 27;   // rear-left
-const int motorPin4 = 32;   // rear-right
+const int motorPin1 = 26;
+const int motorPin2 = 25;
+const int motorPin3 = 27;
+const int motorPin4 = 32;
 
 #define MOTOR_CH_1    0
 #define MOTOR_CH_2    1
@@ -117,7 +105,7 @@ Kalman kalmanPitch;
 Kalman kalmanYaw;
 
 unsigned long currentTime, previousTime;
-float elapsedTime; // in seconds
+float elapsedTime;
 
 MPU6050 mpu;  
 
@@ -126,7 +114,6 @@ int16_t gx, gy, gz;
 
 float accRoll  = 0.0f;
 float accPitch = 0.0f;
-// Yaw from accelerometer is typically unreliable; real code uses magnetometer
 float accYaw   = 0.0f; 
 
 float gyroRollRate  = 0.0f;
@@ -154,7 +141,6 @@ void setup() {
   Serial.print("\nWi-Fi connected, IP: ");
   Serial.println(WiFi.localIP());
 
-  // 2. Start UDP
   udp.begin(UDP_PORT);
   Serial.print("UDP listening on port ");
   Serial.println(UDP_PORT);
@@ -181,7 +167,6 @@ void setup() {
 
   previousTime = micros();
   
-  // calibrateAllESCs();
   armAllESCs();
 }
 
@@ -194,7 +179,6 @@ void loop() {
 
   currentRoll  = getKalmanAngle(kalmanRoll,  accRoll,  gyroRollRate,  elapsedTime);
   currentPitch = getKalmanAngle(kalmanPitch, accPitch, gyroPitchRate, elapsedTime);
-  // For yaw, typically you'd rely on a magnetometer or at least a drift compensation technique
   currentYaw   = getKalmanAngle(kalmanYaw,   accYaw,   gyroYawRate,   elapsedTime);
 
   errorRoll  = rollSetpoint  - currentRoll;
@@ -217,10 +201,10 @@ void loop() {
   prevErrorPitch = errorPitch;
   prevErrorYaw   = errorYaw;
 
-  int motor1 = baseThrottle + pitchOutput + rollOutput + yawOutput;  // front-right
-  int motor2 = baseThrottle + pitchOutput - rollOutput - yawOutput;  // front-left
-  int motor3 = baseThrottle - pitchOutput - rollOutput + yawOutput;  // rear-left
-  int motor4 = baseThrottle - pitchOutput + rollOutput - yawOutput;  // rear-right
+  int motor1 = baseThrottle + pitchOutput + rollOutput + yawOutput;
+  int motor2 = baseThrottle + pitchOutput - rollOutput - yawOutput;
+  int motor3 = baseThrottle - pitchOutput - rollOutput + yawOutput;
+  int motor4 = baseThrottle - pitchOutput + rollOutput - yawOutput;
 
   motor1 = constrainESC(motor1);
   motor2 = constrainESC(motor2);
@@ -232,7 +216,6 @@ void loop() {
   writeMotorPWM(MOTOR_CH_3, motor3);
   writeMotorPWM(MOTOR_CH_4, motor4);
 
-  // Debug output
   Serial.print("Roll: ");   Serial.print(currentRoll);
   Serial.print("\tPitch: "); Serial.print(currentPitch);
   Serial.print("\tYaw: ");   Serial.print(currentYaw);
@@ -252,16 +235,15 @@ void readIMUData() {
   float A_RES = 16384.0;
   float G_RES = 131.0;
 
-  float Ax = (float)ax / A_RES; // in g
+  float Ax = (float)ax / A_RES;
   float Ay = (float)ay / A_RES;
   float Az = (float)az / A_RES;
 
-  // Convert gyro to deg/s
   float Gx = (float)gx / G_RES; 
   float Gy = (float)gy / G_RES; 
   float Gz = (float)gz / G_RES; 
 
-  accPitch = atan2(-Ax, sqrt(Ay*Ay + Az*Az)) * 57.2958;  // 180/PI
+  accPitch = atan2(-Ax, sqrt(Ay*Ay + Az*Az)) * 57.2958;
   accRoll  = atan2(Ay, Az) * 57.2958;
 
   accYaw = 0.0f;
@@ -280,7 +262,6 @@ void calibrateAllESCs() {
   writeMotorPWM(MOTOR_CH_4, 2000);
   delay(2000);
 
-  // Step 2: Min throttle
   writeMotorPWM(MOTOR_CH_1, 1000);
   writeMotorPWM(MOTOR_CH_2, 1000);
   writeMotorPWM(MOTOR_CH_3, 1000);
@@ -293,18 +274,15 @@ void calibrateAllESCs() {
 void handleUDP() {
   int packetSize = udp.parsePacket();
   if (packetSize) {
-    // Clear buffer
     memset(incomingPacket, 0, sizeof(incomingPacket));
 
-    // Read UDP data
     int len = udp.read(incomingPacket, sizeof(incomingPacket) - 1);
     if (len > 0) {
-      incomingPacket[len] = 0; // Null-terminate
+      incomingPacket[len] = 0;
     }
     Serial.print("[UDP] Received: ");
     Serial.println(incomingPacket);
 
-    // Parse JSON
     StaticJsonDocument<256> doc;
     DeserializationError error = deserializeJson(doc, incomingPacket);
     if (!error) {
@@ -337,7 +315,7 @@ void armAllESCs() {
   writeMotorPWM(MOTOR_CH_2, 1000);
   writeMotorPWM(MOTOR_CH_3, 1000);
   writeMotorPWM(MOTOR_CH_4, 1000);
-  delay(3000); // Wait 3s for ESC to beep/arm
+  delay(3000);
   Serial.println("ESC Arming Complete.");
 }
 

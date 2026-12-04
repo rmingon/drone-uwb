@@ -18,53 +18,51 @@ WebsocketsClient client;
 
 Motor motor;
 
-int DISPLAY_VERSION = 3;                            // Which display should be used for the remote controller? 1D or 2D version?
+int DISPLAY_VERSION = 3;
 
-float COMPLEMENTARY_FILTER = 0.80;                   // Complementary filter for combining acc and gyro
+float COMPLEMENTARY_FILTER = 0.80;
 
-double throttle = THROTTLE_MINIMUM + 22;                             // Desired throttle
-float angle_desired[3] = {0.0, 0.0, 0.0};           // Desired angle
+double throttle = THROTTLE_MINIMUM + 22;
+float angle_desired[3] = {0.0, 0.0, 0.0};
 
-float gain_p[3] = {0.8, 0.8, 3};                   // Gain proportional
-float gain_i[3] = {0.13, 0.13, 0.02};                        // Gain integral
-float gain_d[3] = {0.05, 0.05, 0};                    // Gain derivetive
+float gain_p[3] = {0.8, 0.8, 3};
+float gain_i[3] = {0.13, 0.13, 0.02};
+float gain_d[3] = {0.05, 0.05, 0};
 
-float filter = 0.9;                                 // Complementary filter for pid
+float filter = 0.9;
 
-#define PITCH 0                                     // Rotation forward/backward
-#define ROLL 1                                      // Rotation left/right
-#define YAW 2                                       // Rotation around center
+#define PITCH 0
+#define ROLL 1
+#define YAW 2
 
 #define MPU_ADDRESS 0x68
 
-/* --- VARIABLES --- */
+float error_current[3] = {0, 0, 0};
+float error_prev[3] = {0, 0, 0};
 
-float error_current[3] = {0, 0, 0};                 // Current error
-float error_prev[3] = {0, 0, 0};                    // Previous error
+float pid_current[3] = {0, 0, 0};
+float pid_p[3] = {0, 0, 0};
+float pid_i[3] = {0, 0, 0};
+float pid_d[3] = {0, 0, 0};
 
-float pid_current[3] = {0, 0, 0};                   // PID weighted (!) sum of proportional, integral and derivitive error
-float pid_p[3] = {0, 0, 0};                         // PID proportional error     
-float pid_i[3] = {0, 0, 0};                         // PID integral error
-float pid_d[3] = {0, 0, 0};                         // PID derivitive error
+float angle_current[3];
+float angle_acc[3];
+float angle_gyro[3];
+float angle_acc_offset[3] = {0.0,0.0,0.0};
+float angle_gyro_offset[3] = {0.0,0.0,0.0};
 
-float angle_current[3];                             // Angle measured after filtering
-float angle_acc[3];                                 // Angle measured using accelerometer
-float angle_gyro[3];                                // Angle measured using gyro
-float angle_acc_offset[3] = {0.0,0.0,0.0};          // Offsets for gyro angle measurement
-float angle_gyro_offset[3] = {0.0,0.0,0.0};         // Offsets for acc angle measurement
+float angle_acc_raw[3];
+int16_t angle_gyro_raw[3];
 
-float angle_acc_raw[3];                             // Accelerator raw data
-int16_t angle_gyro_raw[3];                          // Gyro raw data
+float time_current;
+float time_prev;
+double time_elapsed;
 
-float time_current;                                 // Current time
-float time_prev;                                    // Previous time
-double time_elapsed;                                // Elapsed time during the last loop
+float rad_to_deg = 180/3.141592654;
 
-float rad_to_deg = 180/3.141592654;                 // Constant for convert radian to degrees
+float lastCommand = 0;
 
-float lastCommand = 0;                              // Time when the last comment has been recieved
-
-int sendDataCounter = 0;                            // Counts when data has been sent the last time to reduce amount of data
+int sendDataCounter = 0;
 
 Adafruit_BMP280 bmp;
 
@@ -117,29 +115,25 @@ double x, y, z;
 #define Z 2
 
 void setupMpu6050Registers() {
-    // Configure power management
-    Wire.beginTransmission(MPU_ADDRESS); // Start communication with MPU
-    Wire.write(0x6B);                    // Request the PWR_MGMT_1 register
-    Wire.write(0x00);                    // Apply the desired configuration to the register
-    Wire.endTransmission();              // End the transmission
+    Wire.beginTransmission(MPU_ADDRESS);
+    Wire.write(0x6B);
+    Wire.write(0x00);
+    Wire.endTransmission();
 
-    // Configure the gyro's sensitivity
-    Wire.beginTransmission(MPU_ADDRESS); // Start communication with MPU
-    Wire.write(0x1B);                    // Request the GYRO_CONFIG register
-    Wire.write(0x08);                    // Apply the desired configuration to the register : ±500°/s
-    Wire.endTransmission();              // End the transmission
+    Wire.beginTransmission(MPU_ADDRESS);
+    Wire.write(0x1B);
+    Wire.write(0x08);
+    Wire.endTransmission();
 
-    // Configure the acceleromter's sensitivity
-    Wire.beginTransmission(MPU_ADDRESS); // Start communication with MPU
-    Wire.write(0x1C);                    // Request the ACCEL_CONFIG register
-    Wire.write(0x10);                    // Apply the desired configuration to the register : ±8g
-    Wire.endTransmission();              // End the transmission
+    Wire.beginTransmission(MPU_ADDRESS);
+    Wire.write(0x1C);
+    Wire.write(0x10);
+    Wire.endTransmission();
 
-    // Configure low pass filter
-    Wire.beginTransmission(MPU_ADDRESS); // Start communication with MPU
-    Wire.write(0x1A);                    // Request the CONFIG register
-    Wire.write(0x03);                    // Set Digital Low Pass Filter about ~43Hz
-    Wire.endTransmission();              // End the transmission
+    Wire.beginTransmission(MPU_ADDRESS);
+    Wire.write(0x1A);
+    Wire.write(0x03);
+    Wire.endTransmission();
 }
 
 void calculatePid();
@@ -276,23 +270,11 @@ void IRAM_ATTR timer_isr() {
 }
 
 void setup() {
-  /*
-    delay(2000);
-
-  motor.init(THROTTLE_MINIMUM, THROTTLE_MAXIMUM);
-
-  delay(300);
-
-  motor.arm();
-  
-  delay(2000);
-  */
-
 
   Serial.begin(115200);
 
-  myLED.begin( LED_GPIO, 1 );         // initialze the myLED object. Here we have 1 LED attached to the LED_GPIO pin
-  myLED.brightness( LED_BRIGHT );     // set the LED photon intensity level
+  myLED.begin( LED_GPIO, 1 );
+  myLED.brightness( LED_BRIGHT );
 
   Wire.begin(21, 22, 400000);
   delay(400);
@@ -303,8 +285,6 @@ void setup() {
 
   getMac();
 
-  /* Two way ranging against the anchors, on its own task. The anchors compute
-     the distance and report it, the drone only takes part in the exchange. */
   uwbTagBegin(macBytes);
 
   WiFi.begin(SSID, PASSWORD);
@@ -323,7 +303,6 @@ void setup() {
   delay(100);
 
   JsonDocument data;
-  /* the anchors report ranges under this EUI, it is what ties them to us */
   data["eui"] = uwbTagEui();
   sendDataToServer("drone", data);
 
@@ -340,14 +319,11 @@ void loop() {
   time_current = millis();
   time_elapsed = (time_current - time_prev) / 1000;
 
-  /* Get gyro's data */
   readGyro();
   readAccelerometer();
 
-  /* Filter the data to reduce noise */
   filterAngle();
 
-  /* Calculate PID */
   calculatePid();
 
   setMotorPids();
@@ -356,28 +332,23 @@ void loop() {
 
   if (dataToSend) {
     sendPositionToServer();
-    // sendData2();
     dataToSend = false;
   }
 }
 
 void calculatePid() {
-  /* Save previous errors */
   error_prev[PITCH] = error_current[PITCH];
   error_prev[ROLL] = error_current[ROLL];
   error_prev[YAW] = error_current[YAW];
 
-  /* Calculate current error */
   error_current[PITCH] = angle_current[PITCH] - angle_desired[PITCH];
   error_current[ROLL] = angle_current[ROLL] - angle_desired[ROLL];
   error_current[YAW] = angle_current[YAW] - angle_desired[YAW];
 
-  /* Calculate weighted proportional error */
   pid_p[PITCH] = gain_p[PITCH] * error_current[PITCH];
   pid_p[ROLL] = gain_p[ROLL] * error_current[ROLL];
   pid_p[YAW] = gain_p[YAW] * error_current[YAW];
 
-  /* Calculated weighted derivitive error */
   float pid_d_new[3];
 
   pid_d_new[PITCH] = gain_d[PITCH] * (error_current[PITCH] - error_prev[PITCH]) / time_elapsed;
@@ -388,17 +359,16 @@ void calculatePid() {
   pid_d[ROLL] = filter * pid_d[ROLL] + (1 - filter) * pid_d_new[ROLL];
   pid_d[YAW] = filter * pid_d[YAW] + (1 - filter) * pid_d_new[YAW];
 
-  /* Calculate weighted sum of the PID */
   pid_current[PITCH] = pid_p[PITCH] + pid_i[PITCH] + pid_d[PITCH];
   pid_current[ROLL] = pid_p[ROLL] + pid_i[ROLL] + pid_d[ROLL];
   pid_current[YAW] = pid_p[YAW] + pid_i[YAW] + pid_d[YAW];
 }
 
 void setMotorPids() {
-    motor.frontRight(throttle + pid_current[PITCH] - pid_current[ROLL] - pid_current[YAW]);      // Set PID for back left motor
-    motor.rearRight(throttle - pid_current[PITCH] - pid_current[ROLL] + pid_current[YAW]);      // Set PID for back right motor
-    motor.rearLeft(throttle - pid_current[PITCH] + pid_current[ROLL] - pid_current[YAW]);      // Set PID for back right motor
-    motor.frontLeft(throttle + pid_current[PITCH] + pid_current[ROLL] + pid_current[YAW]);      // Set PID for back left motor
+    motor.frontRight(throttle + pid_current[PITCH] - pid_current[ROLL] - pid_current[YAW]);
+    motor.rearRight(throttle - pid_current[PITCH] - pid_current[ROLL] + pid_current[YAW]);
+    motor.rearLeft(throttle - pid_current[PITCH] + pid_current[ROLL] - pid_current[YAW]);
+    motor.frontLeft(throttle + pid_current[PITCH] + pid_current[ROLL] + pid_current[YAW]);
 }
 
 void emergencyLanding() {
@@ -412,11 +382,11 @@ void emergencyLanding() {
 void filterAngle() {
   float angle_new[3];
 
-  angle_new[PITCH] = -(COMPLEMENTARY_FILTER * (-angle_current[PITCH] + angle_gyro[PITCH] * time_elapsed) + (1 - COMPLEMENTARY_FILTER) * angle_acc[PITCH]);    // Positive angle -> forward
-  angle_new[ROLL] = COMPLEMENTARY_FILTER * (angle_current[ROLL] + angle_gyro[ROLL] * time_elapsed) + (1 - COMPLEMENTARY_FILTER) * angle_acc[ROLL];            // Positive angle -> right
-  angle_new[YAW] = COMPLEMENTARY_FILTER * (angle_current[YAW] + angle_gyro[YAW] * time_elapsed) + (1 - COMPLEMENTARY_FILTER) * angle_acc[YAW];                // Calculated by chris
+  angle_new[PITCH] = -(COMPLEMENTARY_FILTER * (-angle_current[PITCH] + angle_gyro[PITCH] * time_elapsed) + (1 - COMPLEMENTARY_FILTER) * angle_acc[PITCH]);
+  angle_new[ROLL] = COMPLEMENTARY_FILTER * (angle_current[ROLL] + angle_gyro[ROLL] * time_elapsed) + (1 - COMPLEMENTARY_FILTER) * angle_acc[ROLL];
+  angle_new[YAW] = COMPLEMENTARY_FILTER * (angle_current[YAW] + angle_gyro[YAW] * time_elapsed) + (1 - COMPLEMENTARY_FILTER) * angle_acc[YAW];
 
-  float value = 0.5; // some weird stuff is going on here, this is we we use the value variable
+  float value = 0.5;
 
   angle_current[PITCH] = value * angle_current[PITCH] + (1 - value) * angle_new[PITCH];
   angle_current[ROLL] = value * angle_current[ROLL] + (1 - value) * angle_new[ROLL];
@@ -424,47 +394,38 @@ void filterAngle() {
 }
 
 void readGyro() {
-  /* Ask gyro for gyro data */
   Wire.beginTransmission(MPU_ADDRESS);
   Wire.write(0x43);
   Wire.endTransmission(false);
   Wire.requestFrom(MPU_ADDRESS, 6, true);
 
-  /* Save received answer */
   angle_gyro_raw[PITCH] = Wire.read()<<8|Wire.read();
   angle_gyro_raw[ROLL] = Wire.read()<<8|Wire.read();
-  angle_gyro_raw[YAW] = Wire.read()<<8|Wire.read();         // Added, did not check if that works
+  angle_gyro_raw[YAW] = Wire.read()<<8|Wire.read();
 
-  /* Convert the data to degrees */
   angle_gyro[PITCH] = angle_gyro_raw[PITCH] / 131.0;
   angle_gyro[ROLL] = angle_gyro_raw[ROLL] / 131.0;
-  angle_gyro[YAW] = angle_gyro_raw[YAW] / 131.0;              // Added, did not check if that works
+  angle_gyro[YAW] = angle_gyro_raw[YAW] / 131.0;
 
-  /* Subtract gyro offset value, this is done here, because the total angle is calculated by integration */
   angle_gyro[PITCH] = angle_gyro[PITCH] - angle_gyro_offset[PITCH];
   angle_gyro[ROLL] = angle_gyro[ROLL] - angle_gyro_offset[ROLL];
   angle_gyro[YAW] = angle_gyro[YAW] - angle_gyro_offset[YAW];
 }
 
 void readAccelerometer() {
-  /* Ask gyro for acceleration data */
   Wire.beginTransmission(MPU_ADDRESS);
   Wire.write(0x3B);
   Wire.endTransmission(false);
   Wire.requestFrom(MPU_ADDRESS, 6, true);
 
-  /* Save received answer */
   angle_acc_raw[PITCH] = (Wire.read()<<8|Wire.read()) / 16384.0;
   angle_acc_raw[ROLL] = (Wire.read()<<8|Wire.read()) / 16384.0;
   angle_acc_raw[YAW] = (Wire.read()<<8|Wire.read()) / 16384.0;
 
-  /* Convert the data to g */
   angle_acc[PITCH] = atan(angle_acc_raw[ROLL] / sqrt(pow(angle_acc_raw[PITCH], 2) + pow(angle_acc_raw[YAW], 2))) * rad_to_deg;
   angle_acc[ROLL] = atan(-1 * angle_acc_raw[PITCH] / sqrt(pow(angle_acc_raw[ROLL], 2) + pow(angle_acc_raw[YAW], 2))) * rad_to_deg;
   angle_acc[YAW] = atan(angle_acc_raw[PITCH] / angle_acc_raw[ROLL]);
-  //angle_acc[YAW] = angle_acc_raw[YAW] / 16384.0;                   // Calculated by my own, don't know if its correct...
 
-  /* Subtract Acc angle offsets, this is done here, since the total angle is calculated by integration and offsets there interfere with integration */
   angle_acc[PITCH] = angle_acc[PITCH] - angle_acc_offset[PITCH];
   angle_acc[ROLL] = angle_acc[ROLL] - angle_acc_offset[ROLL];
   angle_acc[YAW] = angle_acc[YAW] - angle_acc_offset[YAW];
@@ -475,20 +436,17 @@ void calibrateAngleOffsets() {
   float gyro_avg[3] = {0.0,0.0,0.0};
   float acc_avg[3] = {0.0,0.0,0.0};
   for(int i = 0; i < num; i++){
-    // Read Gyro angles and add to average
     readGyro();
     gyro_avg[PITCH] += angle_gyro[PITCH];
     gyro_avg[ROLL] += angle_gyro[ROLL];
     gyro_avg[YAW] += angle_gyro[YAW];
     
-    // Read ACC angles and add to average
     readAccelerometer();
     acc_avg[PITCH] += angle_acc[PITCH];
     acc_avg[ROLL] += angle_acc[ROLL];
     acc_avg[YAW] += angle_acc[YAW];
   }
 
-  // divide sums by number of measurements to get average
   angle_gyro_offset[PITCH] = gyro_avg[PITCH] / num;
   angle_gyro_offset[ROLL] = gyro_avg[ROLL] / num;
   angle_gyro_offset[YAW] = gyro_avg[YAW] / num;

@@ -63,9 +63,6 @@ describe("drone position", () => {
   });
 
   test("lands on one of the two mirrored solutions when a tilted plane is all it has", () => {
-    /* Three anchors define a plane and the drone can be on either side of it.
-       Nothing in the distances says which, so the contract is that the fix is
-       one of the two, exactly, not that it is the true one. */
     const spread: AnchorPoint[] = [
       { address: 1, x: 0, y: 0, z: 0 },
       { address: 2, x: 5.5, y: 0.2, z: 0 },
@@ -84,7 +81,6 @@ describe("drone position", () => {
   });
 
   test("uses an obstructed distance rather than losing the fourth anchor", () => {
-    /* The height would otherwise be a coin toss, see the test above. */
     const spread: AnchorPoint[] = [
       { address: 1, x: 0, y: 0, z: 0 },
       { address: 2, x: 5.5, y: 0.2, z: 0 },
@@ -99,7 +95,6 @@ describe("drone position", () => {
   });
 
   test("handles anchors mounted on a wall rather than a floor", () => {
-    /* all four in the x = 0 plane, which the world XY frame cannot describe */
     const wall: AnchorPoint[] = [
       { address: 1, x: 0, y: 0, z: 0 },
       { address: 2, x: 0, y: 6, z: 0 },

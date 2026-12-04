@@ -1,19 +1,9 @@
-/*
- * Websocket feed for the web interface, and the drone's own connection.
- *
- * Browsers get a full snapshot on connect and then on every tick, which keeps
- * the client stateless. The volume is a few hundred bytes for an installation
- * of this size, so there is nothing to gain from diffing.
- */
-
 import { Subject } from "rxjs";
+import { WS_PORT } from "./ports";
 import { buildSnapshot } from "./snapshot";
-
-const WS_PORT = 1227;
 const TOPIC = "state" as const;
 const TICK_MS = 250;
 
-/** Messages a drone sends over the socket, shaped like the anchors' UDP ones. */
 const incoming = new Subject<any>();
 
 const server = Bun.serve({
@@ -31,7 +21,6 @@ const server = Bun.serve({
       try {
         incoming.next(JSON.parse(message.toString()));
       } catch {
-        // a drone sending something unparseable should not take the server down
       }
     },
     close() {},

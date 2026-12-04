@@ -1,17 +1,7 @@
-/*
- * The last few seconds of every reading.
- *
- * A snapshot only holds the latest value, and a single distance says nothing
- * about how much it wanders. Keeping a short window gives the spread shown next
- * to each number and the trail a drone leaves on the plan.
- */
-
 import type { Snapshot } from "../types";
 
 const WINDOW_MS = 10_000;
-/** Anchors only range each other every few seconds, so their legs need longer. */
 const SURVEY_WINDOW_MS = 60_000;
-/** Fewer samples than this and a standard deviation means nothing. */
 const MIN_SAMPLES = 5;
 
 export interface Point {
@@ -31,7 +21,6 @@ interface Fix extends Point {
 
 const series = new Map<string, Sample[]>();
 const fixes = new Map<string, Fix[]>();
-/** when each leg was last measured, so one survey is not counted on every snapshot */
 const measured = new Map<string, number>();
 
 const trim = <T extends { at: number }>(samples: T[], now: number, window = WINDOW_MS) => {
@@ -53,11 +42,10 @@ const SURVEY = "link:";
 export const linkKey = (a: number, b: number) => `${SURVEY}${a}-${b}`;
 export const rangeKey = (eui: string, anchor: number) => `range:${eui}:${anchor}`;
 export const axisKey = (eui: string, axis: "x" | "y" | "z") => `${axis}:${eui}`;
+export const altitudeKey = (eui: string) => `altitude:${eui}`;
 
 export interface History {
-  /** Standard deviation over the window, in metres, by reading key. */
   spread: Map<string, number>;
-  /** Recent positions of each drone, oldest first, by EUI. */
   trails: Map<string, Point[]>;
 }
 
@@ -73,6 +61,7 @@ export const observe = (snapshot: Snapshot): History => {
 
   for (const tag of snapshot.tags) {
     for (const range of tag.ranges) record(rangeKey(tag.eui, range.anchor), now, range.distance);
+    if (tag.telemetry?.altitude != null) record(altitudeKey(tag.eui), now, tag.telemetry.altitude);
 
     if (!tag.position) continue;
     const { x, y, z } = tag.position;

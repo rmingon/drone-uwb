@@ -1,5 +1,3 @@
-/* Mirror of the snapshot code/server/src/snapshot.ts publishes. */
-
 export interface AnchorPoint {
   address: number;
   x: number;
@@ -13,6 +11,9 @@ export interface SnapshotAnchor {
   main: boolean;
   ip: string;
   lastSeen: number;
+  version: string | null;
+  hash: string | null;
+  current: boolean | null;
 }
 
 export interface SnapshotLink {
@@ -37,10 +38,50 @@ export interface Position {
   zAssumed: boolean;
 }
 
+export interface Telemetry {
+  altitude: number | null;
+  battery: number | null;
+  at: number;
+}
+
 export interface SnapshotTag {
   eui: string;
   ranges: TagRange[];
   position: Position | null;
+  telemetry: Telemetry | null;
+}
+
+export interface FirmwareInfo {
+  version: string;
+  project: string;
+  built: string;
+  hash: string;
+  size: number;
+}
+
+export type UpdateState =
+  | "queued"
+  | "sent"
+  | "downloading"
+  | "restarting"
+  | "done"
+  | "failed"
+  | "skipped";
+
+export interface AnchorUpdate {
+  address: number;
+  state: UpdateState;
+  progress: number;
+  error: string | null;
+  at: number;
+}
+
+export interface UpdateJob {
+  hash: string;
+  startedAt: number;
+  finishedAt: number | null;
+  error: string | null;
+  anchors: AnchorUpdate[];
 }
 
 export interface Snapshot {
@@ -50,4 +91,6 @@ export interface Snapshot {
   links: SnapshotLink[];
   layout: AnchorPoint[] | null;
   tags: SnapshotTag[];
+  firmware: FirmwareInfo | null;
+  update: UpdateJob | null;
 }

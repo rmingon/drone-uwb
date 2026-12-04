@@ -1,6 +1,7 @@
 #include "uwb_tag.h"
 
 #include <atomic>
+#include <math.h>
 #include <stdio.h>
 
 #include <DW1000Ng.hpp>
@@ -14,8 +15,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "baro.h"
+#include "battery.h"
 #include "pins.h"
 #include "uwb_profile.h"
+#include "uwb_telemetry.h"
 
 static_assert(DW1000NG_SPI_MODE == DW_SPI_MODE, "DW1000NG_SPI_MODE in platformio.ini must match DW_SPI_MODE in pins.h");
 
@@ -30,7 +34,7 @@ static const uint8_t MAX_CHAIN_LENGTH = 16;
 static const uint8_t RANGE_ATTEMPTS = 3;
 static const uint32_t TASK_STACK_BYTES = 8192;
 static const UBaseType_t TASK_PRIORITY = 5;
-static const BaseType_t TASK_CORE = 0;
+static const BaseType_t TASK_CORE = 1;
 
 static frame_filtering_configuration_t TAG_FRAME_FILTER = {
     false,
@@ -94,6 +98,23 @@ static void read_address(void) {
     s_address = (uint16_t)DW1000NgUtils::bytesAsValue(address, 2);
 }
 
+static void load_telemetry(void) {
+    uwb_telemetry_t telemetry = {};
+
+    telemetry.has_altitude = baro_ready();
+    if (telemetry.has_altitude) {
+        const float cm = baro_altitude_m() * 100.0f;
+        telemetry.altitude_cm = (int16_t)lroundf(fminf(fmaxf(cm, (float)INT16_MIN), (float)INT16_MAX));
+    }
+
+    const float millivolts = battery_read_volts() * 1000.0f;
+    telemetry.has_battery = millivolts > 0.0f;
+    telemetry.battery_mv = (uint16_t)lroundf(fminf(millivolts, (float)UINT16_MAX));
+
+    byte payload[UWB_TELEMETRY_LEN];
+    DW1000NgRTLS::setFinalPayload(payload, uwb_telemetry_encode(&telemetry, payload));
+}
+
 static RangeResult range_with_retries(uint16_t anchor) {
     RangeResult result = {false, false, 0, 0};
     for (uint8_t attempt = 0; attempt < RANGE_ATTEMPTS && !result.success; attempt++) {
@@ -135,6 +156,7 @@ static void uwb_tag_task(void *arg) {
 
     for (;;) {
         s_attempts++;
+        load_telemetry();
         const RangeRequestResult request = DW1000NgRTLS::tagRangeRequest();
         if (request.success) {
             s_answers++;

@@ -5,15 +5,11 @@
 
 #include "uwb_profile.h"
 
-/* DW1000 wiring, same as the anchors */
 static const uint8_t PIN_SS = 5;
 static const uint8_t PIN_RST = 14;
 
-/* Antenna delay matters far less on the tag than on the anchors: the anchor is
-   the one computing the distance. Keep it consistent with them anyway. */
 static const uint16_t ANTENNA_DELAY = 16436;
 
-/* A tag is addressed directly, so unlike an anchor it does not accept blinks. */
 static frame_filtering_configuration_t TAG_FRAME_FILTER = {
     false,
     false,
@@ -29,7 +25,6 @@ static char eui_hex[UWB_EUI_HEX_LEN] = "";
 static byte eui_bytes[8];
 static volatile uint32_t cycles = 0;
 
-/* Set by the last anchor of the chain, in ms. */
 static volatile uint32_t blink_rate = 200;
 
 static void uwbTagTask(void *arg) {
@@ -41,8 +36,6 @@ static void uwbTagTask(void *arg) {
     DW1000Ng::setNetworkId(RTLS_APP_ID);
     DW1000Ng::setAntennaDelay(ANTENNA_DELAY);
 
-    /* Without a timeout the tag blocks forever when no anchor answers, and the
-       ranging task would never yield again. */
     DW1000Ng::setPreambleDetectionTimeout(UWB_PREAMBLE_DETECTION_TIMEOUT);
     DW1000Ng::setSfdDetectionTimeout(UWB_SFD_DETECTION_TIMEOUT);
     DW1000Ng::setReceiveFrameWaitTimeoutPeriod(UWB_RECEIVE_FRAME_TIMEOUT_US);
@@ -63,15 +56,11 @@ static void uwbTagTask(void *arg) {
                 blink_rate = result.new_blink_rate;
             }
         }
-        /* Yields the core between cycles; also paces how often the anchors get
-           a fresh distance. */
         vTaskDelay(pdMS_TO_TICKS(blink_rate));
     }
 }
 
 void uwbTagBegin(const uint8_t mac[6]) {
-    /* EUI is the wifi MAC padded to 8 bytes, so the anchors can report an id
-       the server can tie back to this drone. */
     eui_bytes[0] = mac[0];
     eui_bytes[1] = mac[1];
     eui_bytes[2] = mac[2];
@@ -85,8 +74,6 @@ void uwbTagBegin(const uint8_t mac[6]) {
         snprintf(eui_hex + i * 2, 3, "%02x", eui_bytes[i]);
     }
 
-    /* Core 0: the Arduino loop with the PID runs on core 1 and must not be
-       slowed down by the busy waits inside the ranging exchange. */
     xTaskCreatePinnedToCore(uwbTagTask, "uwb_tag", 4096, nullptr, 1, nullptr, 0);
 }
 

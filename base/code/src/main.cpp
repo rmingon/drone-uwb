@@ -13,7 +13,9 @@
 #include "nvs.h"
 
 #include "config.h"
+#include "identity.h"
 #include "led.h"
+#include "ota.h"
 #include "ranging.h"
 #include "uwb_profile.h"
 #include "wifi.h"
@@ -22,14 +24,12 @@ static const char *TAG = "ANCHOR";
 
 static char uniq[16] = "";
 
-static char packetBuffer[255];
+static char packetBuffer[384];
 
 static int udp_socket = -1;
 static struct sockaddr_in server_addr;
 static bool server_resolved = false;
 
-/* "esp_server" is looked up lazily and cached, the same way WiFiUDP resolved the
-   host on every beginPacket() call. */
 static bool resolveServer() {
     char port[8];
     snprintf(port, sizeof(port), "%d", UDP_PORT);
@@ -52,7 +52,6 @@ static bool resolveServer() {
     return true;
 }
 
-/** Takes ownership of `data`. */
 static void sendDataToServer(const char *type, cJSON *data) {
     cJSON *doc = cJSON_CreateObject();
     cJSON_AddStringToObject(doc, "uniq", uniq);
@@ -80,8 +79,6 @@ static void sendDataToServer(const char *type, cJSON *data) {
 static void getMac() {
     uint8_t mac[6];
     ESP_ERROR_CHECK(wifi_get_mac(mac));
-    /* Arduino's String(byte, HEX) drops leading zeros; keep that so the id the
-       server already knows does not change. */
     snprintf(uniq, sizeof(uniq), "%x%x%x%x%x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
@@ -95,17 +92,11 @@ static void openSocket() {
     local.sin_addr.s_addr = htonl(INADDR_ANY);
     ESP_ERROR_CHECK(bind(udp_socket, (struct sockaddr *)&local, sizeof(local)) == 0 ? ESP_OK : ESP_FAIL);
 
-    /* the main loop polls the socket between ranging exchanges, so it must not block */
     int nonblocking = 1;
     lwip_ioctl(udp_socket, FIONBIO, &nonblocking);
 }
 
-/* ------------------------------------------------- antenna delay storage -- */
-
 #define NVS_NAMESPACE "anchor"
-/* The antenna delay depends on the pulse frequency, so a value calibrated on
-   one radio profile is wrong on the other. Key it by profile so switching
-   never silently reuses a stale calibration. */
 #define NVS_KEY_ANT_DLY "ant_dly_" UWB_PROFILE_KEY
 
 static uint16_t loadAntennaDelay() {
@@ -131,18 +122,23 @@ static void storeAntennaDelay(uint16_t antenna_delay) {
     nvs_close(nvs);
 }
 
-/* -------------------------------------------------------------- reporting -- */
-
-/**
- * Tells the server this anchor exists. Sent on a timer rather than only at boot:
- * an anchor with no tag in range never reports a measurement, and without this
- * the server would age it out and the interface would lose it.
- */
 static void announce() {
+    const identity_t *identity = identity_get();
+
     cJSON *hello = cJSON_CreateObject();
-    cJSON_AddNumberToObject(hello, "address", ANCHOR_ADDRESS);
-    cJSON_AddBoolToObject(hello, "main", ANCHOR_IS_MAIN);
+    cJSON_AddNumberToObject(hello, "address", identity->address);
+    cJSON_AddBoolToObject(hello, "main", identity->main);
+    cJSON_AddNumberToObject(hello, "next", identity->next);
+    cJSON *peers = cJSON_AddArrayToObject(hello, "peers");
+    for (uint8_t i = 0; i < identity->peer_count; i++) {
+        cJSON_AddItemToArray(peers, cJSON_CreateNumber(identity->peers[i]));
+    }
+    cJSON_AddStringToObject(hello, "version", ota_running_version());
+    cJSON_AddStringToObject(hello, "built", ota_running_build_time());
+    cJSON_AddStringToObject(hello, "hash", ota_running_hash());
     sendDataToServer("anchor", hello);
+
+    ranging_reannounce_tags();
 }
 
 static void announceIfDue() {
@@ -162,7 +158,7 @@ static void reportNewTags() {
         cJSON_AddStringToObject(data, "eui", tag.eui);
         cJSON_AddNumberToObject(data, "address", tag.address);
         sendDataToServer("tag", data);
-        ESP_LOGI(TAG, "tag %s is now address %u", tag.eui, tag.address);
+        ESP_LOGD(TAG, "tag %s is address %u", tag.eui, tag.address);
     }
 }
 
@@ -174,18 +170,22 @@ static void reportRange(const ranging_measure_t &measure) {
     cJSON_AddNumberToObject(data, "rx_power", measure.rx_power);
     cJSON_AddNumberToObject(data, "fp_power", measure.fp_power);
     cJSON_AddBoolToObject(data, "los", measure.line_of_sight);
-    /* A distance to another anchor describes the network itself, not a drone,
-       so the server files it separately. */
+    if (measure.has_telemetry && measure.telemetry.has_altitude) {
+        cJSON_AddNumberToObject(data, "altitude", measure.telemetry.altitude_cm / 100.0);
+    }
+    if (measure.has_telemetry && measure.telemetry.has_battery) {
+        cJSON_AddNumberToObject(data, "battery", measure.telemetry.battery_mv / 1000.0);
+    }
     sendDataToServer(measure.is_anchor ? "peer" : "range", data);
 }
-
-/* ------------------------------------------------------------------------- */
 
 static void setup() {
     ESP_ERROR_CHECK(wifi_start(SSID, PASSWORD));
 
     getMac();
-    ESP_LOGI(TAG, "anchor %s, short address %d", uniq, ANCHOR_ADDRESS);
+    identity_load();
+    ESP_LOGI(TAG, "anchor %s, short address %u, firmware %s (%s, %s)", uniq, identity_get()->address,
+             ota_running_version(), ota_running_hash(), ota_running_build_time());
 
     ESP_ERROR_CHECK(led_init(LED_GPIO, LED_COUNT));
     led_set_brightness(LED_BRIGHTNESS);
@@ -204,6 +204,61 @@ static void setup() {
     ranging_init(loadAntennaDelay());
 
     led_set_pixel(0, LED_GREEN);
+}
+
+static void reportUpdate(const char *state, int percent, const char *detail) {
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(data, "state", state);
+    cJSON_AddNumberToObject(data, "progress", percent);
+    if (detail != nullptr) {
+        cJSON_AddStringToObject(data, "error", detail);
+    }
+    sendDataToServer("ota", data);
+}
+
+static void runUpdate(const cJSON *ota, const struct sockaddr_in *source) {
+    const cJSON *port = cJSON_GetObjectItem(ota, "port");
+    const cJSON *path = cJSON_GetObjectItem(ota, "path");
+    if (!cJSON_IsNumber(port) || !cJSON_IsString(path) || path->valuestring[0] != '/') {
+        ESP_LOGW(TAG, "ota command needs a port and a path");
+        return;
+    }
+
+    char url[160];
+    snprintf(url, sizeof(url), "http://%s:%d%s", inet_ntoa(source->sin_addr), (int)port->valuedouble,
+             path->valuestring);
+
+    led_set_pixel(0, LED_WHITE);
+    led_set_pixel(1, LED_WHITE);
+    if (ota_run(url, reportUpdate) == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_restart();
+    }
+    led_set_pixel(0, LED_GREEN);
+    led_set_pixel(1, 0);
+}
+
+static bool storeIdentity(const cJSON *wanted) {
+    const cJSON *address = cJSON_GetObjectItem(wanted, "address");
+    const cJSON *next = cJSON_GetObjectItem(wanted, "next");
+    const cJSON *peers = cJSON_GetObjectItem(wanted, "peers");
+    if (!cJSON_IsNumber(address) || !cJSON_IsNumber(next) || !cJSON_IsArray(peers)) {
+        ESP_LOGW(TAG, "identity command needs address, next and peers");
+        return false;
+    }
+
+    identity_t identity = {};
+    identity.address = (uint16_t)address->valuedouble;
+    identity.main = cJSON_IsTrue(cJSON_GetObjectItem(wanted, "main"));
+    identity.next = (uint16_t)next->valuedouble;
+
+    const cJSON *peer = nullptr;
+    cJSON_ArrayForEach(peer, peers) {
+        if (cJSON_IsNumber(peer) && identity.peer_count < IDENTITY_MAX_PEERS) {
+            identity.peers[identity.peer_count++] = (uint16_t)peer->valuedouble;
+        }
+    }
+    return identity_store(&identity);
 }
 
 static void handleCommand() {
@@ -232,7 +287,18 @@ static void handleCommand() {
         ranging_set_antenna_delay(value);
     }
 
-    const bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(doc, "reboot"));
+    bool reboot = cJSON_IsTrue(cJSON_GetObjectItem(doc, "reboot"));
+
+    const cJSON *identity = cJSON_GetObjectItem(doc, "identity");
+    if (cJSON_IsObject(identity) && storeIdentity(identity)) {
+        reboot = true;
+    }
+
+    const cJSON *ota = cJSON_GetObjectItem(doc, "ota");
+    if (cJSON_IsObject(ota)) {
+        runUpdate(ota, (const struct sockaddr_in *)&source);
+    }
+
     cJSON_Delete(doc);
 
     if (reboot) {
@@ -242,6 +308,7 @@ static void handleCommand() {
 
 static void loop() {
     handleCommand();
+    ota_confirm(wifi_is_connected());
     announceIfDue();
     reportNewTags();
 

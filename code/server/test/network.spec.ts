@@ -58,8 +58,6 @@ describe("anchor liveness", () => {
   beforeEach(() => reset());
 
   test("a re-announcement keeps a quiet anchor alive", () => {
-    /* An anchor with nothing in range never reports a measurement, so the
-       heartbeat is the only thing standing between it and the timeout. */
     const start = Date.now();
     registerAnchor({ id: "a1", ip: "10.0.0.1", address: 1, main: true }, start);
 

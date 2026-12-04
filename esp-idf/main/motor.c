@@ -1,10 +1,3 @@
-/*
- * motor.c
- *
- *  Created on: Sep 26, 2023
- *      Author: roro
- */
-
 #include "freertos/FreeRTOS.h"
 #include "driver/ledc.h"
 #include "freertos/queue.h"

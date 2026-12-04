@@ -1,11 +1,3 @@
-/*
- * mpu_6050.c
- *
- *  Created on: Sep 26, 2023
- *      Author: roro
- */
-
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -39,14 +31,12 @@ static const char *TAG = "MPU6050";
 #define I2C_MASTER_FREQ_HZ 100000
 
 void initMPU6050() {
-	// create and execute the command link
 	i2c_cmd_handle_t cmd = i2c_cmd_link_create();
 	i2c_master_start(cmd);
 	i2c_master_write_byte(cmd,(MPU_ADD << 1) | I2C_MASTER_WRITE,true);
 	i2c_master_write_byte(cmd,MPU6050_PWR,true);
 	i2c_master_write_byte(cmd,0x0,true);
 	i2c_master_start(cmd);
-	// Set filter rate to 1khz
 	i2c_master_write_byte(cmd,(MPU_ADD << 1) | I2C_MASTER_WRITE,true);
 	i2c_master_write_byte(cmd,MPU6050_RATE,true);
 	i2c_master_write_byte(cmd,0x07,true);
@@ -78,7 +68,6 @@ int16_t getTemp() {
 	i2c_cmd_link_delete(cmd);
 	TempRaw = (TempH << 8 | TempL);
 	TempDeg = TempRaw/340+36.53;
-	//printf("\n Temp: %d\n", TempDeg);
 	return TempDeg;
 }
 

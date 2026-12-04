@@ -1,25 +1,10 @@
-/*
- * Where a drone is, from its distances to anchors whose coordinates the survey
- * already gave us.
- *
- * Four spheres meet in one point, three in two points mirrored about the plane
- * through their centres. With measurement noise they do not meet at all, so
- * this solves the overdetermined system in the least squares sense rather than
- * intersecting anything.
- */
-
 import type { AnchorPoint } from "./layout";
 
 export interface Position {
   x: number;
   y: number;
   z: number;
-  /** anchors that contributed */
   used: number;
-  /**
-   * The anchors used were all in one plane, so the drone could be on either
-   * side of it. The side above the plane was chosen.
-   */
   zAssumed: boolean;
 }
 
@@ -28,7 +13,6 @@ export interface Observation {
   distance: number;
 }
 
-/** How far out of the common plane an anchor may sit and still count as in it. */
 const COPLANAR_EPSILON = 0.05;
 
 type Vec = [number, number, number];
@@ -45,7 +29,6 @@ const cross = (a: Vec, b: Vec): Vec => [
 const norm = (a: Vec) => Math.sqrt(dot(a, a));
 const unit = (a: Vec): Vec => scale(a, 1 / norm(a));
 
-/** Gaussian elimination with partial pivoting. Returns null on a singular system. */
 const solve = (a: number[][], b: number[]): number[] | null => {
   const n = b.length;
   const m = a.map((row, i) => [...row, b[i]!]);
@@ -65,11 +48,9 @@ const solve = (a: number[][], b: number[]): number[] | null => {
     }
   }
 
-  /* full Gauss-Jordan leaves one non zero per row, on the diagonal */
   return m.map((row, i) => row[n]! / row[i]!);
 };
 
-/** Normal equations of A x = b. */
 const leastSquares = (a: number[][], b: number[]): number[] | null => {
   const width = a[0]?.length ?? 0;
   if (width === 0 || a.length < width) return null;
@@ -87,10 +68,6 @@ const leastSquares = (a: number[][], b: number[]): number[] | null => {
   return solve(ata, atb);
 };
 
-/**
- * Linearises |x - p_i| = d_i by subtracting the first equation from the others,
- * in whatever coordinates the callers hands over.
- */
 const multilaterate = (centres: number[][], distances: number[]): number[] | null => {
   const base = centres[0]!;
   const baseDistance = distances[0]!;
@@ -127,9 +104,6 @@ export const solvePosition = (
   const centres: Vec[] = fixes.map((f) => [f.point.x, f.point.y, f.point.z]);
   const distances = fixes.map((f) => f.distance);
 
-  /* Build the plane through the first three anchors. Everything is measured in
-     that frame, so a tilted or wall mounted installation works the same as a
-     floor mounted one. */
   const origin = centres[0]!;
   const alongFirst = sub(centres[1]!, origin);
   if (norm(alongFirst) < 1e-9) return null;
@@ -137,7 +111,7 @@ export const solvePosition = (
 
   const towardsThird = sub(centres[2]!, origin);
   const inPlane = sub(towardsThird, scale(e1, dot(towardsThird, e1)));
-  if (norm(inPlane) < 1e-9) return null; // the three are in line
+  if (norm(inPlane) < 1e-9) return null;
   const e2 = unit(inPlane);
   const normal = cross(e1, e2);
 
@@ -149,8 +123,6 @@ export const solvePosition = (
   const spread = local.map((p) => p[2]!);
   const coplanar = Math.max(...spread) - Math.min(...spread) < COPLANAR_EPSILON;
 
-  /* Out of plane anchors are the only thing that can tell the two mirrored
-     solutions apart, and three anchors never can. */
   if (!coplanar && fixes.length >= 4) {
     const solution = multilaterate(local, distances);
     if (!solution) return null;
@@ -169,9 +141,6 @@ export const solvePosition = (
   const u = solution[0]!;
   const v = solution[1]!;
 
-  /* Lift perpendicular to the anchor plane with one sphere. Both signs fit, so
-     take the one on the far side from the origin of the world frame, which for
-     a floor mounted set is up. */
   const offset = Math.sqrt(
     Math.max(0, distances[0]! * distances[0]! - (u - local[0]![0]!) ** 2 - (v - local[0]![1]!) ** 2),
   );

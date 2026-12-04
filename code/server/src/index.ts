@@ -1,7 +1,10 @@
 import { filter, merge, Subject } from "rxjs";
 import { Anchor } from "./anchor";
 import { Drone } from "./drone";
-import { registerAnchor, touchAnchor } from "./network";
+import "./http";
+import { getAnchor, registerAnchor, touchAnchor } from "./network";
+import { OTA_PORT, UDP_PORT } from "./ports";
+import { noteReport, setSender, type AnchorOtaReport } from "./update";
 import { $wsIncoming, wsPort } from "./ws";
 
 export interface DronePosition {
@@ -12,34 +15,36 @@ export interface DronePosition {
 }
 
 interface DroneConnection {
-  /** EUI the anchors will report this drone under */
   eui: string;
 }
 
 interface AnchorConnection {
-  /** short address of the anchor in the ranging chain */
   address: number;
-  /** the main anchor is the one tags blink at */
   main: boolean;
+  next?: number;
+  peers?: number[];
+  version?: string;
+  built?: string;
+  hash?: string;
 }
 
-/** Announced by the main anchor when it hands a short address to a tag. */
 export interface AnchorTag {
   eui: string;
   address: number;
 }
 
-/** One completed two way ranging exchange, as measured by one anchor. */
 export interface AnchorRange {
-  address: number;   // short address of the tag
-  range: number;     // meters, median filtered
-  raw_range: number; // meters, this exchange alone
-  rx_power: number;  // dBm
-  fp_power: number;  // dBm, first path
-  los: boolean;      // direct path looks clear
+  address: number;
+  range: number;
+  raw_range: number;
+  rx_power: number;
+  fp_power: number;
+  los: boolean;
+  altitude?: number;
+  battery?: number;
 }
 
-type DataType = DroneConnection | AnchorConnection | AnchorRange | AnchorTag | DronePosition
+type DataType = DroneConnection | AnchorConnection | AnchorRange | AnchorTag | AnchorOtaReport | DronePosition
 
 interface Data<T> {
   uniq: string;
@@ -51,7 +56,7 @@ interface Data<T> {
 const udp = new Subject<Data<DataType>>();
 
 await Bun.udpSocket({
-  port: 7051,
+  port: UDP_PORT,
   socket: {
     data(_socket, buf, _port, addr) {
       try {
@@ -59,16 +64,13 @@ await Bun.udpSocket({
         data.ip = addr
         udp.next(data);
       } catch {
-        // a malformed datagram should not take the server down
       }
     }
   }
 })
 
-/* Anchors speak UDP, drones speak websocket, both send the same envelope. */
 const listener = merge(udp, $wsIncoming)
 
-/* Narrows the shared stream down to one message type. */
 const ofType = <T extends DataType>(type: string) =>
   filter((message: Data<DataType>): message is Data<T> => message.type === type)
 
@@ -77,17 +79,14 @@ const $droneConnection = listener.pipe(ofType<DroneConnection>("drone"))
 const $anchorTag = listener.pipe(ofType<AnchorTag>("tag"))
 const $anchorRange = listener.pipe(ofType<AnchorRange>("range"))
 const $anchorPeer = listener.pipe(ofType<AnchorRange>("peer"))
+const $anchorOta = listener.pipe(ofType<AnchorOtaReport>("ota"))
 const $dronePosition = listener.pipe(ofType<DronePosition>("position"))
 
 const anchors = new Map<string, Anchor>()
 const drones = new Map<string, Drone>()
 
-/** EUI reported by the anchors -> the drone that announced it */
 const dronesByEui = new Map<string, Drone>()
 
-/* Anchors re-announce on a timer, so this fires every few seconds per anchor.
-   Refresh the existing one rather than replacing it, and only log the first
-   sighting. */
 $anchorConnection.subscribe(({uniq, ip, data}) => {
   const address = data?.address ?? 0
   const main = data?.main ?? false
@@ -102,8 +101,16 @@ $anchorConnection.subscribe(({uniq, ip, data}) => {
     console.log(`anchor ${uniq} is address ${address}${main ? " (main)" : ""}, ${anchors.size} known`)
   }
 
-  registerAnchor({id: uniq, ip, address, main})
+  const { next, peers, version, built, hash } = data ?? {}
+  registerAnchor({id: uniq, ip, address, main, next, peers, version, built, hash})
 })
+
+$anchorOta.subscribe(({uniq, data}) => {
+  touchAnchor(uniq)
+  noteReport(getAnchor(uniq), data)
+})
+
+setSender((id, command) => anchors.get(id)?.udpSend(command))
 
 $anchorTag.subscribe(({uniq, data}) => {
   const anchor = anchors.get(uniq)
@@ -118,7 +125,6 @@ $anchorRange.subscribe(({uniq, data}) => {
   anchor.setRange(data)
 })
 
-/* A distance to another anchor describes the installation, not a drone. */
 $anchorPeer.subscribe(({uniq, data}) => {
   const anchor = anchors.get(uniq)
   if (!anchor) return
@@ -142,4 +148,4 @@ $dronePosition.subscribe((position) => {
 
 export { anchors, drones, dronesByEui }
 
-console.log(`listening for anchors on udp 7051, serving the interface on ws ${wsPort}`)
+console.log(`listening for anchors on udp ${UDP_PORT}, serving the interface on ws ${wsPort}, anchor firmware on http ${OTA_PORT}`)

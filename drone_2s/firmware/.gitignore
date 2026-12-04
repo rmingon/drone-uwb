@@ -4,8 +4,17 @@
 .vscode/launch.json
 .vscode/ipch
 src/secrets.h
+include/net_config.h
 build/
 sdkconfig
 sdkconfig.*
 !sdkconfig.defaults
 managed_components/
+# the last recordings of tools/drone.py ident, spin, hold and hop
+tools/ident_last.json
+tools/spin_last.json
+tools/hold_last.json
+tools/hop_last.json
+# each motor's share of the duty, learnt hop after hop
+tools/trim.json
+__pycache__/

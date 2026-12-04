@@ -75,6 +75,11 @@ bool wifi_wait_connected(uint32_t timeout_ms)
     return (bits & WIFI_CONNECTED_BIT) != 0;
 }
 
+bool wifi_is_connected(void)
+{
+    return (xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT) != 0;
+}
+
 esp_err_t wifi_get_mac(uint8_t mac[6])
 {
     return esp_read_mac(mac, ESP_MAC_WIFI_STA);

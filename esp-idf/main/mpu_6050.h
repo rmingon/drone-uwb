@@ -1,10 +1,3 @@
-/*
- * mpu_6050.h
- *
- *  Created on: Sep 26, 2023
- *      Author: roro
- */
-
 #ifndef MAIN_MPU_6050_H_
 #define MAIN_MPU_6050_H_
 
@@ -33,4 +26,4 @@ void accTask(void *pvParameters);
 void gyroTask(void *pvParameters);
 
 
-#endif /* MAIN_MPU_6050_H_ */
+#endif

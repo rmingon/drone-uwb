@@ -33,6 +33,10 @@
 
 static byte SEQ_NUMBER = 0;
 
+static constexpr size_t FINAL_MESSAGE_LEN = 22;
+static byte finalPayload[RTLS_FINAL_PAYLOAD_MAX];
+static size_t finalPayloadLen = 0;
+
 namespace DW1000NgRTLS {
 
     byte increaseSequenceNumber(){
@@ -81,9 +85,11 @@ namespace DW1000NgRTLS {
            the whole exchange is lost. Upstream read the clock first and then did
            two register reads and three writes inside that window, on a bus where
            every transaction costs tens of microseconds. */
-        byte finalMessage[] = {DATA, SHORT_SRC_AND_DEST, SEQ_NUMBER++, 0,0, 0,0, 0,0, RANGING_TAG_FINAL_RESPONSE_EMBEDDED,
+        byte finalMessage[FINAL_MESSAGE_LEN + RTLS_FINAL_PAYLOAD_MAX] = {DATA, SHORT_SRC_AND_DEST, SEQ_NUMBER++, 0,0, 0,0, 0,0, RANGING_TAG_FINAL_RESPONSE_EMBEDDED,
             0,0,0,0,0,0,0,0,0,0,0,0
         };
+        const size_t finalMessageLen = FINAL_MESSAGE_LEN + finalPayloadLen;
+        memcpy(finalMessage + FINAL_MESSAGE_LEN, finalPayload, finalPayloadLen);
 
         DW1000Ng::getNetworkId(&finalMessage[3]);
         memcpy(&finalMessage[5], anchor_address, 2);
@@ -102,7 +108,7 @@ namespace DW1000NgRTLS {
         DW1000Ng::setDelayedTRX(futureTimeBytes);
 
         DW1000NgUtils::writeValueToBytes(finalMessage + 18, (uint32_t)(timeFinalMessageSent + antennaDelay), 4);
-        DW1000Ng::setTransmitData(finalMessage, sizeof(finalMessage));
+        DW1000Ng::setTransmitData(finalMessage, finalMessageLen);
         DW1000Ng::startTransmit(TransmitMode::DELAYED);
         /* ---- and closes here ---- */
 
@@ -112,6 +118,11 @@ namespace DW1000NgRTLS {
             ESP_LOGW("dw1000ng-rtls", "delayed TX setup took %lu us of a %u us budget",
                      (unsigned long)window, (unsigned)reply_delay);
         }
+    }
+
+    void setFinalPayload(const byte data[], size_t len) {
+        finalPayloadLen = len > RTLS_FINAL_PAYLOAD_MAX ? RTLS_FINAL_PAYLOAD_MAX : len;
+        memcpy(finalPayload, data, finalPayloadLen);
     }
 
     void transmitRangingConfirm(byte tag_short_address[], byte next_anchor[]) {
@@ -334,7 +345,7 @@ namespace DW1000NgRTLS {
     RangeAcceptResult anchorCompletePoll(byte poll_data[], size_t poll_len, NextActivity next, uint16_t value) {
         /* Upstream left this uninitialized, so a frame that is neither a poll
            nor a final response returned garbage in .success. */
-        RangeAcceptResult returnValue = {false, 0, 0};
+        RangeAcceptResult returnValue = {};
 
         double range;
         {
@@ -346,7 +357,7 @@ namespace DW1000NgRTLS {
                 delayMicroseconds(1500);
 
                 if(!DW1000NgRTLS::receiveFrame()) {
-                    returnValue = {false, 0, 0};
+                    returnValue = {};
                 } else {
 
                     size_t rfinal_len = DW1000Ng::getReceivedDataLength();
@@ -381,7 +392,15 @@ namespace DW1000NgRTLS {
                         if(range <= 0) 
                             range = 0.000001;
 
-                        returnValue = {true, range, static_cast<uint16_t>(DW1000NgUtils::bytesAsValue(&rfinal_data[7], 2))};
+                        returnValue = {};
+                        returnValue.success = true;
+                        returnValue.range = range;
+                        returnValue.tag_address = static_cast<uint16_t>(DW1000NgUtils::bytesAsValue(&rfinal_data[7], 2));
+                        if(rfinal_len > FINAL_MESSAGE_LEN) {
+                            const size_t extra = rfinal_len - FINAL_MESSAGE_LEN;
+                            returnValue.payload_len = extra > RTLS_FINAL_PAYLOAD_MAX ? RTLS_FINAL_PAYLOAD_MAX : extra;
+                            memcpy(returnValue.payload, rfinal_data + FINAL_MESSAGE_LEN, returnValue.payload_len);
+                        }
                     }
                 }
             }
@@ -392,7 +411,7 @@ namespace DW1000NgRTLS {
 
     RangeAcceptResult anchorRangeAccept(NextActivity next, uint16_t value) {
         if(!DW1000NgRTLS::receiveFrame()) {
-            return {false, 0, 0};
+            return {};
         }
 
         size_t poll_len = DW1000Ng::getReceivedDataLength();

@@ -9,7 +9,8 @@ bun run dev
 ```
 
 It connects to the server's websocket, `ws://<same host>:1227` by default.
-Override with `VITE_SERVER_WS`.
+Override with `VITE_SERVER_WS`. The button that updates the anchors talks to
+`http://<same host>:7052`, override with `VITE_SERVER_HTTP`.
 
 With no hardware running there is nothing to look at, so `?demo=1` feeds the
 view a generated installation, including a drone flying laps and an anchor that
@@ -35,6 +36,14 @@ every 10 cm. The right side is the same thing as numbers.
 
 Range circles are the quickest way to see a bad distance: with good ones the
 circles cross at the drone, with a biased one they miss each other.
+
+Under a drone's position come its barometric height, counted from where it was
+switched on, and its battery voltage. The drone sends both over UWB and the
+anchors pass them on. The barometer is shown as it is, it does not feed the
+position.
+
+The anchor table says which firmware build each anchor runs. When the server
+has a newer one, "Update anchors" pushes it, one anchor at a time.
 
 Next to each number, the spread is its standard deviation over the last ten
 seconds, one minute for the distances between anchors since those are only

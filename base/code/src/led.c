@@ -11,10 +11,8 @@
 
 static const char *TAG = "LED";
 
-/* 1 tick = 0.1 us */
 #define LED_RMT_RESOLUTION_HZ (10 * 1000 * 1000)
 #define LED_MAX_PIXELS        8
-/* WS2812 latch, datasheet asks for >50 us of idle low */
 #define LED_RESET_US 80
 
 static rmt_channel_handle_t s_channel;
@@ -40,7 +38,6 @@ esp_err_t led_init(int gpio, uint16_t count)
     };
     ESP_RETURN_ON_ERROR(rmt_new_tx_channel(&channel_config, &s_channel), TAG, "rmt channel");
 
-    /* WS2812: a 0 bit is 0.3 us high then 0.9 us low, a 1 bit the other way round */
     rmt_bytes_encoder_config_t encoder_config = {
         .bit0 = {.level0 = 1, .duration0 = 3, .level1 = 0, .duration1 = 9},
         .bit1 = {.level0 = 1, .duration0 = 9, .level1 = 0, .duration1 = 3},

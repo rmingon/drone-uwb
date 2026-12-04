@@ -1,29 +1,23 @@
-/*
- * The anchor network: who is connected, and how far apart they are.
- *
- * Anchors measure each other with the same two way ranging they use on the
- * drones, so the shape of the installation is discovered rather than entered by
- * hand. See base/code/src/ranging.cpp, the self survey.
- */
-
-/** An anchor that has not been heard from in this long is treated as gone. */
 export const ANCHOR_TIMEOUT_MS = 15000;
 
-/** Anchors do not move, so a leg of the survey stays valid much longer than a
- *  distance to a drone. */
 export const LINK_MAX_AGE_MS = 60000;
 
 export interface AnchorInfo {
-  id: string;      // anchor uniq, its MAC
+  id: string;
   ip: string;
-  address: number; // short address in the ranging chain
+  address: number;
   main: boolean;
+  next?: number;
+  peers?: number[];
+  version?: string;
+  built?: string;
+  hash?: string;
   lastSeen: number;
 }
 
 export interface PeerLink {
-  a: number; // lower address
-  b: number; // higher address
+  a: number;
+  b: number;
   distance: number;
   los: boolean;
   at: number;
@@ -50,10 +44,6 @@ export const getAnchors = (now = Date.now()) =>
 
 export const getAllAnchors = () => [...anchors.values()];
 
-/**
- * One leg of the survey. Only the anchor that ran the exchange knows the
- * distance, so a leg is reported once, by whichever side computed it.
- */
 export const setPeerLink = (
   from: number,
   to: number,

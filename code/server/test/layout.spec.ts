@@ -1,7 +1,6 @@
 import { expect, test, describe } from "bun:test";
 import { solveLayout } from "../src/layout";
 
-/** Pairwise distances of a known set of points, as the survey would report them. */
 const distancesOf = (points: Record<number, [number, number, number]>) => {
   return (a: number, b: number) => {
     const p = points[a];
@@ -31,7 +30,6 @@ describe("anchor layout", () => {
     expect(points).not.toBeNull();
     expect(points).toHaveLength(4);
 
-    // the frame is arbitrary, the distances are not
     expect(between(points!, 0, 1)).toBeCloseTo(4, 6);
     expect(between(points!, 1, 2)).toBeCloseTo(3, 6);
     expect(between(points!, 0, 2)).toBeCloseTo(5, 6);

@@ -1,10 +1,3 @@
-/*
- * led.h
- *
- *  Created on: Sep 26, 2023
- *      Author: roro
- */
-
 #ifndef MAIN_LED_H_
 #define MAIN_LED_H_
 
@@ -23,4 +16,4 @@ led_strip_handle_t ledInit(void);
 void setLed(Color color);
 
 
-#endif /* MAIN_LED_H_ */
+#endif

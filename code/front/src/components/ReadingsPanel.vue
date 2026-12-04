@@ -1,16 +1,15 @@
 <script setup lang="ts">
-/* The numbers behind the plan, as tables. */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { anchorName, droneNames } from '../naming'
-import { axisKey, linkKey, rangeKey } from '../stores/history'
-import type { Snapshot } from '../types'
+import { altitudeKey, axisKey, linkKey, rangeKey } from '../stores/history'
+import { updateAnchors } from '../stores/state'
+import type { Snapshot, SnapshotAnchor } from '../types'
 
 const props = defineProps<{
   snapshot: Snapshot | null
   spread: Map<string, number>
 }>()
 
-/** An anchor reports every second or so; silent for this long, something is off. */
 const STALE_SECONDS = 5
 const AXES = ['x', 'y', 'z'] as const
 
@@ -22,6 +21,32 @@ const anchors = computed(() => {
 })
 
 const links = computed(() => props.snapshot?.links ?? [])
+
+const firmware = computed(() => props.snapshot?.firmware ?? null)
+const update = computed(() => props.snapshot?.update ?? null)
+const updating = computed(() => update.value !== null && update.value.finishedAt === null)
+const behind = computed(() => anchors.value.filter((anchor) => anchor.current === false))
+const refused = ref('')
+
+const startUpdate = async () => {
+  refused.value = (await updateAnchors()) ?? ''
+}
+
+const firmwareState = (anchor: SnapshotAnchor) => {
+  const job = update.value?.anchors.find((entry) => entry.address === anchor.address)
+
+  if (job && updating.value) {
+    if (job.state === 'queued') return { text: 'waiting its turn', fault: false }
+    if (job.state === 'sent') return { text: 'update requested', fault: false }
+    if (job.state === 'downloading') return { text: `updating ${job.progress} %`, fault: false }
+    if (job.state === 'restarting') return { text: 'restarting', fault: false }
+  }
+  if (job?.state === 'failed') return { text: 'update failed', fault: true }
+
+  if (anchor.hash === null) return { text: 'needs one flash over serial', fault: false }
+  if (anchor.current === false) return { text: `${anchor.hash.slice(0, 8)}, behind`, fault: true }
+  return { text: anchor.hash.slice(0, 8), fault: false }
+}
 
 const expectedLinks = computed(() => {
   const count = anchors.value.length
@@ -36,11 +61,11 @@ const drones = computed(() => {
     .sort((a, b) => a.eui.localeCompare(b.eui))
 })
 
-/* ages against the server's own clock, so a browser that is off does not lie */
 const seconds = (at: number) => Math.max(0, Math.round(((props.snapshot?.at ?? at) - at) / 1000))
 const age = (at: number) => (seconds(at) < 1 ? 'now' : `${seconds(at)} s`)
 
 const metres = (value: number | undefined) => (value === undefined ? '' : value.toFixed(2))
+const signed = (value: number) => `${value < 0 ? '-' : '+'}${Math.abs(value).toFixed(2)}`
 const wander = (key: string) => {
   const deviation = props.spread.get(key)
   return deviation === undefined ? '' : `±${deviation.toFixed(2)}`
@@ -84,11 +109,34 @@ const wander = (key: string) => {
           </tr>
           <tr>
             <td colspan="5" class="pb-1.5 text-[10.5px] text-graphite">
-              <span v-if="anchor.main" class="text-ink">main, </span>{{ anchor.id }}, {{ anchor.ip }}
+              <div class="flex flex-wrap justify-between gap-x-2">
+                <span class="whitespace-nowrap"><span v-if="anchor.main" class="text-ink">main, </span>{{ anchor.id }}, {{ anchor.ip }}</span>
+                <span class="whitespace-nowrap" :class="firmwareState(anchor).fault ? 'text-fault' : ''">{{ firmwareState(anchor).text }}</span>
+              </div>
             </td>
           </tr>
         </tbody>
       </table>
+
+      <div v-if="firmware && anchors.length > 0" class="mt-1 border-t border-hair pt-2 text-[11px] leading-snug text-graphite">
+        <div class="flex items-center justify-between gap-3">
+          <span>
+            Firmware on offer
+            <span class="font-mono text-[10.5px] text-ink">{{ firmware.hash.slice(0, 8) }}</span>,
+            built {{ firmware.built }}
+          </span>
+          <button
+            v-if="behind.length > 0 && !updating"
+            type="button"
+            class="shrink-0 border border-ink px-2.5 py-1 text-[12px] text-ink hover:bg-hair"
+            @click="startUpdate"
+          >
+            Update {{ behind.length }} {{ behind.length === 1 ? 'anchor' : 'anchors' }}
+          </button>
+        </div>
+        <p v-if="update?.error" class="mt-1 text-fault">Update stopped, {{ update.error }}.</p>
+        <p v-else-if="refused" class="mt-1 text-fault">{{ refused }}</p>
+      </div>
     </section>
 
     <section class="border-b border-ink px-4 py-3">
@@ -162,6 +210,18 @@ const wander = (key: string) => {
           No position. It takes three clear distances and a solved layout.
         </p>
 
+        <div v-if="drone.telemetry" class="mt-2 grid grid-cols-3 border-t border-hair pt-2 font-mono tabular-nums">
+          <div v-if="drone.telemetry.altitude !== null">
+            <div class="text-[10.5px] text-graphite">barometer</div>
+            <div class="text-[14px] leading-5">{{ signed(drone.telemetry.altitude) }} m</div>
+            <div class="h-4 text-[10.5px] text-graphite">{{ wander(altitudeKey(drone.eui)) }}</div>
+          </div>
+          <div v-if="drone.telemetry.battery !== null">
+            <div class="text-[10.5px] text-graphite">battery</div>
+            <div class="text-[14px] leading-5">{{ drone.telemetry.battery.toFixed(2) }} V</div>
+          </div>
+        </div>
+
         <table class="mt-2 w-full font-mono text-[12px] tabular-nums">
           <tbody>
             <tr v-for="range in drone.ranges" :key="range.anchor" class="border-t border-hair">
@@ -187,6 +247,10 @@ const wander = (key: string) => {
           first sits at the origin, the second on the x axis.
         </li>
         <li>A dashed stroke, or "blocked", is a measurement taken without a clear line of sight.</li>
+        <li>
+          The barometer reads the height above where the drone was switched on, and comes over UWB
+          with the battery. It is not used for the position.
+        </li>
         <li>
           Spread is the standard deviation over the last ten seconds, one minute between anchors.
           The dots behind a drone are where it was during those ten seconds.

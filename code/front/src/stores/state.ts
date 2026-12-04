@@ -1,10 +1,3 @@
-/*
- * Live view of the anchor network.
- *
- * The server sends a full snapshot four times a second, so there is no state to
- * merge here: the last message is the truth.
- */
-
 import { reactive, shallowReadonly } from "vue";
 import type { Snapshot } from "../types";
 import { demoSnapshot } from "./demo";
@@ -18,12 +11,31 @@ const serverUrl = () => {
   return `ws://${location.hostname || "localhost"}:1227`;
 };
 
+const controlUrl = () => {
+  const configured = import.meta.env.VITE_SERVER_HTTP;
+  if (configured) return configured as string;
+  return `http://${location.hostname || "localhost"}:7052`;
+};
+
+export const updateAnchors = async (): Promise<string | null> => {
+  try {
+    const response = await fetch(`${controlUrl()}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (response.ok) return null;
+    const body = (await response.json().catch(() => ({}))) as { error?: string };
+    return body.error ?? `the server answered ${response.status}`;
+  } catch {
+    return `cannot reach ${controlUrl()}`;
+  }
+};
+
 const state = reactive({
   connected: false,
-  /** true when showing generated data because the query string asked for it */
   demo: false,
   snapshot: null as Snapshot | null,
-  /** how much each reading has wandered lately, see history.ts */
   spread: new Map<string, number>(),
   trails: new Map<string, Point[]>(),
   lastError: "",
@@ -58,7 +70,6 @@ const connect = () => {
       const message = JSON.parse(event.data) as Snapshot;
       if (message.type === "state") accept(message);
     } catch {
-      // a malformed frame is not worth tearing the view down for
     }
   };
 
@@ -81,8 +92,6 @@ const scheduleRetry = () => {
 };
 
 export const startNetworkState = () => {
-  /* With no hardware running there is nothing to look at, so ?demo=1 feeds the
-     view a generated installation. */
   if (new URLSearchParams(location.search).has("demo")) {
     state.demo = true;
     state.connected = true;
@@ -92,6 +101,5 @@ export const startNetworkState = () => {
   connect();
 };
 
-/* shallow, so the snapshot keeps its own type rather than a deeply readonly one */
 export const networkState = shallowReadonly(state);
 export const serverAddress = serverUrl;

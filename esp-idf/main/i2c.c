@@ -1,10 +1,3 @@
-/*
- * i2c.c
- *
- *  Created on: Sep 26, 2023
- *      Author: roro
- */
-
 #include "driver/gpio.h"
 #include "driver/i2c.h"
 #include "esp_err.h"

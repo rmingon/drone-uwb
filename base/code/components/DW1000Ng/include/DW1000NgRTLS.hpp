@@ -89,12 +89,16 @@ typedef struct RangeInfrastructureResult {
     uint16_t new_blink_rate;
 } RangeInfrastructureResult;
 
+constexpr size_t RTLS_FINAL_PAYLOAD_MAX = 16;
+
 typedef struct RangeAcceptResult {
     boolean success;
     double range;
     /* Short address of the tag that was ranged. Added to the upstream struct so
        an anchor can tell which tag a measurement belongs to. */
     uint16_t tag_address;
+    uint8_t payload_len;
+    byte payload[RTLS_FINAL_PAYLOAD_MAX];
 } RangeAcceptResult;
 
 namespace DW1000NgRTLS {
@@ -105,6 +109,8 @@ namespace DW1000NgRTLS {
     void transmitPoll(byte anchor_address[]);
     void transmitResponseToPoll(byte tag_short_address[]);
     void transmitFinalMessage(byte anchor_address[], uint16_t reply_delay, uint64_t timePollSent, uint64_t timeResponseToPollReceived);
+
+    void setFinalPayload(const byte data[], size_t len);
     void transmitRangingConfirm(byte tag_short_address[], byte next_anchor[]);
     void transmitActivityFinished(byte tag_short_address[], byte blink_rate[]);
     

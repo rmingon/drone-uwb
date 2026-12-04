@@ -1,11 +1,4 @@
 <script setup lang="ts">
-/*
- * The sheet: the installation drawn to scale, with everything written on it.
- *
- * plan.ts draws the paper and the strokes. The symbols, dimensions and tick
- * labels are HTML placed on top after each frame, so text stays sharp and the
- * same size at any zoom.
- */
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { Vector3 } from 'three'
 import { anchorName, droneNames } from '../naming'
@@ -29,16 +22,11 @@ interface Mark {
   note?: string
 }
 
-/** Sheet shown before anything is known. */
 const BLANK: Bounds = { x0: -0.5, x1: 2.5, y0: -0.5, y1: 2.5 }
-/** Paper left around the installation, and the step its edges snap to. */
 const SHEET_MARGIN = 0.25
 const SHEET_STEP = 0.5
-/** Along its line, so the dimensions of two crossing diagonals do not collide. */
 const DIMENSION_AT = 0.42
-/** A wild fix must not ask for a square kilometre of paper. */
 const SHEET_LIMIT = 60
-/** Closer to the floor than this, a drop line is just a smudge. */
 const ON_FLOOR = 0.01
 const CIRCLE_STEPS = 96
 
@@ -47,13 +35,11 @@ const canvas = ref<HTMLCanvasElement>()
 const query = new URLSearchParams(location.search)
 const view = ref<View>(query.get('view') === '3d' ? '3d' : 'plan')
 const circles = ref(query.has('circles'))
-/** pixels per metre, as last drawn */
 const zoom = ref(100)
 const bounds = shallowRef<Bounds>(BLANK)
 
 let plan: Plan | null = null
 let observer: ResizeObserver | null = null
-/** anchors the sheet was last sized for */
 let surveyed = ''
 
 const segment = (into: number[], from: Point, to: Point) => {
@@ -74,7 +60,6 @@ const circle = (into: number[], centre: Point, radius: number) => {
   for (let step = 0; step < CIRCLE_STEPS; step++) segment(into, at(step), at(step + 1))
 }
 
-/** Everything the snapshot puts on the sheet: strokes, and what is written where. */
 const drawing = computed(() => {
   const strokes = Object.fromEntries(STROKES.map((kind) => [kind, [] as number[]])) as Record<Stroke, number[]>
   const marks: Mark[] = []
@@ -122,7 +107,6 @@ const drawing = computed(() => {
       if (fix) segment(strokes[range.los ? 'range' : 'rangeHidden'], anchor, fix)
 
       if (circles.value) {
-        /* where the drone can be at its own height, given this one distance */
         const height = fix ? fix.z : anchor.z
         const radius = Math.sqrt(Math.max(0, range.distance ** 2 - (height - anchor.z) ** 2))
         circle(strokes[range.los ? 'circle' : 'circleHidden'], { x: anchor.x, y: anchor.y, z: height }, radius)
@@ -139,7 +123,6 @@ const drawing = computed(() => {
   return { strokes, marks, spots }
 })
 
-/** Labels along two edges of the paper, thinned out when zoomed far. */
 const ticks = computed(() => {
   const marks: Mark[] = []
   const spots = new Map<string, Vector3>()
@@ -170,11 +153,6 @@ const points = computed<Point[]>(() => [
   ...(props.snapshot?.tags ?? []).flatMap((tag) => (tag.position ? [tag.position] : [])),
 ])
 
-/**
- * Sizes the paper around what is on it. It only ever grows for a given set of
- * anchors: a grid that resizes because a reading crossed a line is worse than
- * a little spare paper. Returns true when the anchors changed.
- */
 const stretch = () => {
   const key = (props.snapshot?.layout ?? []).map((point) => point.address).join(',')
   const fresh = key !== surveyed
@@ -213,7 +191,6 @@ const stretch = () => {
   return fresh
 }
 
-/** Brings the whole sheet into view, and anything that has strayed off it. */
 const frame = () => {
   const { x0, x1, y0, y1 } = bounds.value
   plan?.fit([
@@ -258,7 +235,6 @@ watch(
 )
 watch(bounds, (next) => plan?.setGrid(next))
 watch(view, (next) => plan?.setView(next))
-/* after the DOM update, so the marks of this snapshot exist when they get placed */
 watch(drawing, paint, { flush: 'post' })
 watch(ticks, () => plan?.invalidate(), { flush: 'post' })
 watch(
@@ -316,7 +292,6 @@ const status = computed(() => {
   return { text: 'no answer, retrying', fault: true }
 })
 
-/** Why the sheet is empty, when it is. */
 const missingLayout = computed(() => {
   const snapshot = props.snapshot
   if (!snapshot || snapshot.layout) return ''
@@ -405,7 +380,6 @@ const missingLayout = computed(() => {
       <template v-else>Drag to turn, right drag to move, wheel to zoom.</template>
     </p>
 
-    <!-- title block, where a drawing keeps it -->
     <div class="absolute bottom-0 right-0 border-l border-t border-ink bg-paper">
       <div class="border-b border-ink px-3 py-2">
         <h1 class="text-[15px] font-semibold leading-tight">UWB network</h1>
@@ -449,7 +423,6 @@ const missingLayout = computed(() => {
   transform: translate(-50%, -50%);
 }
 
-/* keeps lettering readable where it crosses a stroke */
 .halo {
   text-shadow:
     1px 0 theme('colors.paper'),
@@ -471,7 +444,6 @@ const missingLayout = computed(() => {
   font-weight: 500;
 }
 
-/* a dimension interrupts its line, as on any drawing */
 .dimension {
   transform: translate(-50%, -50%);
   padding: 0 4px;

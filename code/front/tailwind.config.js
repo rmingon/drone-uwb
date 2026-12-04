@@ -1,4 +1,3 @@
-/** @type {import('tailwindcss').Config} */
 export default {
   content: [
     "./index.html",
@@ -6,9 +5,6 @@ export default {
   ],
   theme: {
     extend: {
-      /* A drawing on graph paper: black ink for what is fixed, a blue pen for
-         what moves, red kept for what is wrong. src/three/plan.ts repeats the
-         paper, ink and pen values for the canvas. */
       colors: {
         paper: '#fdfcf9',
         ink: '#17181a',
