@@ -13,6 +13,8 @@ ranging between them.
 [![Vue](https://img.shields.io/badge/front-Vue%20%2B%20three.js-42b883?style=flat-square)](code/front)
 [![KiCad](https://img.shields.io/badge/hardware-KiCad-314cb0?style=flat-square)](drone_with_esc)
 
+<img src="drone_2s/real_top.jpg" alt="Assembled drone-uwb quadcopter on its 2S board, with the UWB module and the ESP32-S3" width="420">
+
 ### Demos
 
 [First flight](https://youtube.com/shorts/m3bDPPfCCp4?feature=share) ·
@@ -344,6 +346,8 @@ to a drone.
 </details>
 
 ### Drone for a 2S battery
+
+![Assembled 2S drone](drone_2s/real_top.jpg?raw=true)
 
 ![3D](drone_2s/3d.png?raw=true)
 
