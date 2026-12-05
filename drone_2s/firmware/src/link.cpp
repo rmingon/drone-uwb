@@ -235,6 +235,12 @@ static void handle_packet(const char *packet, const struct sockaddr_in *source) 
     if (cJSON_IsObject(gains)) {
         set_gains(gains);
     }
+    const cJSON *pos = cJSON_GetObjectItem(doc, "pos");
+    if (cJSON_IsArray(pos) && cJSON_GetArraySize(pos) == 2 && cJSON_IsNumber(cJSON_GetArrayItem(pos, 0)) &&
+        cJSON_IsNumber(cJSON_GetArrayItem(pos, 1))) {
+        bench_position((float)cJSON_GetArrayItem(pos, 0)->valuedouble / 1000.0f,
+                       (float)cJSON_GetArrayItem(pos, 1)->valuedouble / 1000.0f);
+    }
     const cJSON *ota = cJSON_GetObjectItem(doc, "ota");
     if (cJSON_IsObject(ota)) {
         run_update(ota, source);

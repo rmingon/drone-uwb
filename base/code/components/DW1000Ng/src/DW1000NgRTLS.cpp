@@ -35,6 +35,7 @@ static byte SEQ_NUMBER = 0;
 
 static constexpr size_t FINAL_MESSAGE_LEN = 22;
 static byte finalPayload[RTLS_FINAL_PAYLOAD_MAX];
+static uint8_t lastRangeStage = 0;
 static size_t finalPayloadLen = 0;
 
 namespace DW1000NgRTLS {
@@ -178,18 +179,26 @@ namespace DW1000NgRTLS {
         }
     }
 
-    void waitForTransmission() {
+    boolean waitForTransmission() {
         const uint32_t start = micros();
+        boolean sent = true;
         while(!DW1000Ng::isTransmitDone()) {
+            if(DW1000Ng::wasLastTransmitDelayed() && DW1000Ng::isTransmitLate()) {
+                DW1000Ng::forceTRxOff();
+                sent = false;
+                break;
+            }
             if(micros() - start > TX_WAIT_LIMIT_US) {
                 logStall(DW1000Ng::wasLastTransmitDelayed() ? "waitForTransmission(delayed)"
                                                             : "waitForTransmission(immediate)",
                          micros() - start);
                 DW1000Ng::forceTRxOff();
+                sent = false;
                 break;
             }
         }
         DW1000Ng::clearTransmitStatus();
+        return sent;
     }
 
     boolean receiveFrame() {
@@ -213,7 +222,7 @@ namespace DW1000NgRTLS {
     }
 
     static boolean waitForNextRangingStep() {
-        DW1000NgRTLS::waitForTransmission();
+        if(!DW1000NgRTLS::waitForTransmission()) return false;
         if(!DW1000NgRTLS::receiveFrame()) return false;
         return true;
     }
@@ -236,7 +245,8 @@ namespace DW1000NgRTLS {
     }
 
     RangeResult tagRangeSingle(uint16_t anchor, uint16_t replyDelayUs) {
-        RangeResult returnValue;
+        RangeResult returnValue = {false, false, 0, 0};
+        lastRangeStage = RANGE_STAGE_NO_RESPONSE;
 
         byte target_anchor[2];
         DW1000NgUtils::writeValueToBytes(target_anchor, anchor, 2);
@@ -245,6 +255,7 @@ namespace DW1000NgRTLS {
         if(!DW1000NgRTLS::waitForNextRangingStep()) {
             returnValue = {false, false, 0, 0};
         } else {
+            lastRangeStage = RANGE_STAGE_BAD_RESPONSE;
 
             size_t cont_len = DW1000Ng::getReceivedDataLength();
             byte cont_recv[cont_len];
@@ -258,10 +269,15 @@ namespace DW1000NgRTLS {
                     DW1000Ng::getTransmitTimestamp(), // Poll transmit time
                     DW1000Ng::getReceiveTimestamp()  // Response to poll receive time
                 );
+                lastRangeStage = RANGE_STAGE_NO_CONFIRM;
 
                 if(!DW1000NgRTLS::waitForNextRangingStep()) {
+                    if(DW1000Ng::wasLastTransmitDelayed() && DW1000Ng::isTransmitLate()) {
+                        lastRangeStage = RANGE_STAGE_LATE_FINAL;
+                    }
                     returnValue = {false, false, 0, 0};
                 } else {
+                    lastRangeStage = RANGE_STAGE_BAD_CONFIRM;
 
                     size_t act_len = DW1000Ng::getReceivedDataLength();
                     byte act_recv[act_len];
@@ -283,7 +299,14 @@ namespace DW1000NgRTLS {
             
         }
 
+        if(returnValue.success) {
+            lastRangeStage = RANGE_STAGE_DONE;
+        }
         return returnValue;
+    }
+
+    uint8_t tagLastRangeStage() {
+        return lastRangeStage;
     }
 
     RangeInfrastructureResult tagRangeInfrastructure(uint16_t target_anchor, uint16_t finalMessageDelay) {

@@ -1376,6 +1376,10 @@ namespace DW1000Ng {
 		return _isTransmitDone();
 	}
 
+	boolean isTransmitLate() {
+		return DW1000NgUtils::getBit(_sysstatus, LEN_SYS_STATUS, HPDWARN_BIT);
+	}
+
 	void clearTransmitStatus() {
 		_clearTransmitStatus();
 	}

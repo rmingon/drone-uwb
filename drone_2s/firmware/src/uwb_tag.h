@@ -22,3 +22,7 @@ uint32_t uwb_tag_answers(void);
 uint32_t uwb_tag_ranges(void);
 uint32_t uwb_tag_cycles(void);
 uint32_t uwb_tag_retries(void);
+uint32_t uwb_tag_polls(void);
+uint32_t uwb_tag_rounds(void);
+uint32_t uwb_tag_failed(uint8_t stage);
+void uwb_tag_quiet(uint32_t seconds);

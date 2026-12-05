@@ -51,6 +51,12 @@ static void status_task(void *arg) {
                  battery_read_volts(), state_name(state), uwb_tag_eui(), uwb_tag_address(), uwb_tag_last_anchor(),
                  (unsigned long)uwb_tag_attempts(), (unsigned long)uwb_tag_answers(),
                  (unsigned long)uwb_tag_ranges(), (unsigned long)uwb_tag_retries(), (unsigned long)uwb_tag_cycles());
+        ESP_LOGI(TAG, "uwb asked %lu, ranges %lu, rounds %lu, full %lu | failed: no response %lu, bad response %lu, no confirm %lu, bad confirm %lu, late final %lu",
+                 (unsigned long)uwb_tag_polls(), (unsigned long)uwb_tag_ranges(),
+                 (unsigned long)uwb_tag_rounds(), (unsigned long)uwb_tag_cycles(),
+                 (unsigned long)uwb_tag_failed(1), (unsigned long)uwb_tag_failed(2),
+                 (unsigned long)uwb_tag_failed(3), (unsigned long)uwb_tag_failed(4),
+                 (unsigned long)uwb_tag_failed(5));
         vTaskDelay(pdMS_TO_TICKS(STATUS_PERIOD_MS));
     }
 }

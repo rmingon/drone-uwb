@@ -86,6 +86,7 @@ namespace DW1000Ng {
 
 	/** True when the last startTransmit() was a delayed one. Diagnostics. */
 	boolean wasLastTransmitDelayed();
+	boolean isTransmitLate();
 
 	/**
 	Raw register read, for diagnostics only. `reg` and `sub` are the constants in

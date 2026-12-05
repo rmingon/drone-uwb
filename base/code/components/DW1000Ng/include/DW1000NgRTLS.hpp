@@ -90,6 +90,12 @@ typedef struct RangeInfrastructureResult {
 } RangeInfrastructureResult;
 
 constexpr size_t RTLS_FINAL_PAYLOAD_MAX = 16;
+constexpr uint8_t RANGE_STAGE_DONE = 0;
+constexpr uint8_t RANGE_STAGE_NO_RESPONSE = 1;
+constexpr uint8_t RANGE_STAGE_BAD_RESPONSE = 2;
+constexpr uint8_t RANGE_STAGE_NO_CONFIRM = 3;
+constexpr uint8_t RANGE_STAGE_BAD_CONFIRM = 4;
+constexpr uint8_t RANGE_STAGE_LATE_FINAL = 5;
 
 typedef struct RangeAcceptResult {
     boolean success;
@@ -111,11 +117,12 @@ namespace DW1000NgRTLS {
     void transmitFinalMessage(byte anchor_address[], uint16_t reply_delay, uint64_t timePollSent, uint64_t timeResponseToPollReceived);
 
     void setFinalPayload(const byte data[], size_t len);
+    uint8_t tagLastRangeStage();
     void transmitRangingConfirm(byte tag_short_address[], byte next_anchor[]);
     void transmitActivityFinished(byte tag_short_address[], byte blink_rate[]);
     
     boolean receiveFrame();
-    void waitForTransmission();
+    boolean waitForTransmission();
     /*** End of TWR functions ***/
     
     /* Send a request range from tag to the rtls infrastructure */

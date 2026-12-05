@@ -19,3 +19,4 @@ typedef struct {
     float trim[BENCH_MOTOR_COUNT];
 } bench_gains_t;
 bool bench_gains(const bench_gains_t *gains);
+void bench_position(float x_m, float y_m);

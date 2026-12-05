@@ -19,3 +19,5 @@ tools/att_last.json
 # each motor's share of the duty, learnt hop after hop
 tools/trim.json
 __pycache__/
+tools/anchors.json
+tools/*_last_uwb.json

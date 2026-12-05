@@ -32,9 +32,11 @@ static const int64_t RANGING_HOLD_US = 2000000;
 static const uint32_t RADIO_RETRY_MS = 2000;
 static const uint8_t MAX_CHAIN_LENGTH = 16;
 static const uint8_t RANGE_ATTEMPTS = 3;
+static const uint32_t TRACK_PAUSE_MS = 2;
+static const int64_t TRACK_LOST_US = 1000000;
 static const uint32_t TASK_STACK_BYTES = 8192;
-static const UBaseType_t TASK_PRIORITY = 5;
-static const BaseType_t TASK_CORE = 1;
+static const UBaseType_t TASK_PRIORITY = 3;
+static const BaseType_t TASK_CORE = 0;
 
 static frame_filtering_configuration_t TAG_FRAME_FILTER = {
     false,
@@ -60,6 +62,13 @@ static std::atomic<uint32_t> s_blink_rate_ms{DEFAULT_BLINK_RATE_MS};
 static std::atomic<int64_t> s_last_range_us{0};
 static std::atomic<uint16_t> s_address{0};
 static std::atomic<uint16_t> s_last_anchor{0};
+static std::atomic<uint32_t> s_polls{0};
+static std::atomic<uint32_t> s_rounds{0};
+static std::atomic<uint32_t> s_failed[6];
+static std::atomic<int64_t> s_quiet_until_us{0};
+static const uint32_t QUIET_POLL_MS = 100;
+static uint16_t s_chain[MAX_CHAIN_LENGTH];
+static uint8_t s_chain_length;
 
 static bool radio_begin(void) {
     DW1000Ng::initializeNoInterrupt(PIN_DW_SS, PIN_DW_RST);
@@ -126,12 +135,14 @@ static RangeResult range_with_retries(uint16_t anchor) {
     return result;
 }
 
-static void walk_chain(uint16_t anchor) {
+static bool walk_chain(uint16_t anchor) {
+    s_chain_length = 0;
     for (uint8_t hop = 0; hop < MAX_CHAIN_LENGTH; hop++) {
         const RangeResult result = range_with_retries(anchor);
         if (!result.success) {
-            return;
+            return false;
         }
+        s_chain[s_chain_length++] = anchor;
         s_ranges++;
         s_last_anchor = anchor;
         s_last_range_us = esp_timer_get_time();
@@ -140,10 +151,51 @@ static void walk_chain(uint16_t anchor) {
             if (result.new_blink_rate > 0) {
                 s_blink_rate_ms = result.new_blink_rate;
             }
-            return;
+            return true;
         }
         anchor = result.next_anchor;
     }
+    return false;
+}
+
+static bool keep_quiet(void) {
+    bool waited = false;
+    while (esp_timer_get_time() < s_quiet_until_us) {
+        vTaskDelay(pdMS_TO_TICKS(QUIET_POLL_MS));
+        waited = true;
+    }
+    return waited;
+}
+
+static void track(void) {
+    ESP_LOGI(TAG, "%u anchors known, asking each one in turn without waiting to be called", s_chain_length);
+    int64_t heard_us = esp_timer_get_time();
+    while (esp_timer_get_time() - heard_us < TRACK_LOST_US) {
+        if (keep_quiet()) {
+            heard_us = esp_timer_get_time();
+        }
+        load_telemetry();
+        bool all = true;
+        for (uint8_t i = 0; i < s_chain_length; i++) {
+            const RangeResult result = DW1000NgRTLS::tagRangeSingle(s_chain[i], UWB_FINAL_MESSAGE_DELAY_US);
+            s_polls++;
+            if (result.success) {
+                s_ranges++;
+                s_last_anchor = s_chain[i];
+                heard_us = esp_timer_get_time();
+                s_last_range_us = heard_us;
+            } else {
+                all = false;
+                s_failed[DW1000NgRTLS::tagLastRangeStage() % 6]++;
+            }
+            vTaskDelay(pdMS_TO_TICKS(TRACK_PAUSE_MS));
+        }
+        s_rounds++;
+        if (all) {
+            s_cycles++;
+        }
+    }
+    ESP_LOGW(TAG, "no anchor answered for %lld ms, calling again", (long long)(TRACK_LOST_US / 1000));
 }
 
 static void uwb_tag_task(void *arg) {
@@ -155,13 +207,16 @@ static void uwb_tag_task(void *arg) {
     s_radio_ready = true;
 
     for (;;) {
+        keep_quiet();
         s_attempts++;
         load_telemetry();
         const RangeRequestResult request = DW1000NgRTLS::tagRangeRequest();
         if (request.success) {
             s_answers++;
             read_address();
-            walk_chain(request.target_anchor);
+            if (walk_chain(request.target_anchor)) {
+                track();
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(s_blink_rate_ms.load()));
     }
@@ -225,4 +280,20 @@ uint32_t uwb_tag_cycles(void) {
 
 uint32_t uwb_tag_retries(void) {
     return s_retries;
+}
+
+uint32_t uwb_tag_polls(void) {
+    return s_polls;
+}
+
+uint32_t uwb_tag_rounds(void) {
+    return s_rounds;
+}
+
+void uwb_tag_quiet(uint32_t seconds) {
+    s_quiet_until_us = esp_timer_get_time() + (int64_t)seconds * 1000000;
+}
+
+uint32_t uwb_tag_failed(uint8_t stage) {
+    return stage < 6 ? s_failed[stage].load() : 0;
 }

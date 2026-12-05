@@ -24,12 +24,12 @@ static const uint8_t REG_CTRL_MEAS = 0xF4;
 static const uint8_t REG_CONFIG = 0xF5;
 static const uint8_t REG_PRESSURE = 0xF7;
 static const uint8_t RESET_COMMAND = 0xB6;
-static const uint8_t CTRL_MEAS_T2_P16_NORMAL = 0x57;
-static const uint8_t CONFIG_STANDBY_0_5_MS_FILTER_16 = 0x10;
+static const uint8_t CTRL_MEAS_T1_P8_NORMAL = 0x33;
+static const uint8_t CONFIG_STANDBY_0_5_MS_NO_FILTER = 0x00;
 static const uint32_t RESET_SETTLE_MS = 10;
-static const uint32_t SAMPLE_PERIOD_MS = 40;
-static const uint32_t SETTLE_SAMPLES = 25;
-static const uint32_t GROUND_SAMPLES = 50;
+static const uint32_t SAMPLE_PERIOD_MS = 25;
+static const uint32_t SETTLE_SAMPLES = 40;
+static const uint32_t GROUND_SAMPLES = 80;
 static const uint32_t MAX_FAILED_READS = 10;
 static const uint32_t RETRY_MS = 2000;
 static const double PRESSURE_EXPONENT = 0.190295;
@@ -131,8 +131,8 @@ static bool sensor_begin(void) {
     s_calibration.p8 = (int16_t)words[10];
     s_calibration.p9 = (int16_t)words[11];
 
-    if (!write_register(REG_CONFIG, CONFIG_STANDBY_0_5_MS_FILTER_16) ||
-        !write_register(REG_CTRL_MEAS, CTRL_MEAS_T2_P16_NORMAL)) {
+    if (!write_register(REG_CONFIG, CONFIG_STANDBY_0_5_MS_NO_FILTER) ||
+        !write_register(REG_CTRL_MEAS, CTRL_MEAS_T1_P8_NORMAL)) {
         return false;
     }
 

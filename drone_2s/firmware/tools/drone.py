@@ -221,6 +221,112 @@ def run_ota(link, build):
     sys.exit("update failed" if failed.is_set() else "the drone did not come back with the new image")
 
 
+POSITION_PERIOD_S = 0.02
+SURVEY_MOVED_M = 0.10
+SURVEY_RESUME_S = 3.0
+SURVEY_SETTLE_S = 1.0
+
+
+def survey_anchors(link, positions):
+    import uwb
+
+    stored = uwb.distances_of(uwb.load_plan())
+    start = time.time()
+    print(f"anchors: they measure each other while the drone's radio keeps quiet, {uwb.SURVEY_MAX_S:.0f} s at most",
+          flush=True)
+    link.send({"cmd": f"quiet {round(uwb.SURVEY_MAX_S)}"})
+    found = positions.mutual(start)
+    while time.time() - start < uwb.SURVEY_MAX_S and min(count for count, _ in found.values()) < uwb.SURVEY_MIN_MEASURES:
+        time.sleep(0.2)
+        found = positions.mutual(start)
+    link.send({"cmd": "quiet 0"})
+    seen = positions.count
+    end = time.time() + SURVEY_RESUME_S
+    while time.time() < end and positions.count == seen:
+        time.sleep(0.1)
+    time.sleep(SURVEY_SETTLE_S)
+    kept = "the plan keeps the distances of the last time, " + ", ".join(
+        f"{a}-{b} {d:.2f} m" for (a, b), d in zip(uwb.PAIRS, stored))
+    few = [f"{a}-{b} ({count})" for (a, b), (count, _) in found.items() if count < uwb.SURVEY_MIN_MEASURES]
+    if few:
+        print("anchors: too few measures between " + ", ".join(few) + "; " + kept, flush=True)
+        return
+    distances = [found[pair][1] for pair in uwb.PAIRS]
+    if not uwb.makes_triangle(distances):
+        print("anchors: " + ", ".join(f"{d:.2f}" for d in distances) + " m make no triangle; " + kept, flush=True)
+        return
+    plan = uwb.save_distances(distances)
+    positions.place_anchors(distances)
+    print("anchors: " + ", ".join(f"{a}-{b} {d:.2f} m (was {old:.2f})"
+                                  for (a, b), d, old in zip(uwb.PAIRS, distances, stored))
+          + f", measured in {time.time() - start - SURVEY_SETTLE_S:.0f} s", flush=True)
+    moved = max(abs(d - old) for d, old in zip(distances, plan["heading_for"]))
+    if moved > SURVEY_MOVED_M and not positions.raw:
+        print(f"anchors: a distance changed by {moved * 100:.0f} cm since the heading was surveyed; if the anchors "
+              "or the drone were turned too, run heading again", flush=True)
+
+
+def start_positions(link, raw=False, survey=True):
+    import uwb
+
+    state = {"sent": 0.0}
+
+    def forward(x, y, z2):
+        now = time.time()
+        if now - state["sent"] >= POSITION_PERIOD_S:
+            state["sent"] = now
+            link.send({"pos": [round(x * 1000), round(y * 1000)]})
+
+    try:
+        positions = uwb.Positions(forward, raw)
+    except OSError as error:
+        print(f"no position from the anchors: cannot listen on udp {uwb.PORT} ({error}); is the server running?",
+              flush=True)
+        return None
+    positions.start()
+    if not positions.wait_ready():
+        print("no position from the anchors: they have not been heard, the drone gets none", flush=True)
+        return positions
+    if survey:
+        survey_anchors(link, positions)
+    print(f"position from the anchors: forwarding to the drone, anchors at "
+          + ", ".join(f"{a} ({x:.2f}, {y:.2f})" for a, (x, y) in positions.anchors.items()), flush=True)
+    return positions
+
+
+LINK_CHECK_S = 3.0
+
+
+def check_links(positions, needed):
+    import uwb
+
+    if positions is None:
+        if needed:
+            sys.exit("no position from the anchors, the place cannot be held: nothing was started")
+        return
+    time.sleep(LINK_CHECK_S)
+    poor = []
+    for anchor, (count, blur) in sorted(uwb.links(positions, LINK_CHECK_S).items()):
+        if blur is None:
+            print(f"anchor {anchor}: no range in {LINK_CHECK_S:.0f} s", flush=True)
+            poor.append(anchor)
+        else:
+            print(f"anchor {anchor}: {count} ranges in {LINK_CHECK_S:.0f} s, the first path is {blur:.1f} dB under "
+                  f"the whole signal" + (" (poor)" if blur > uwb.MAX_BLUR_DB else ""), flush=True)
+            if blur > uwb.MAX_BLUR_DB:
+                poor.append(anchor)
+    if poor and needed:
+        sys.exit("the link to anchor " + ", ".join(str(a) for a in poor) + " is poor, the place cannot be held: "
+                 "nothing was started, move or turn the drone")
+
+
+def save_positions(positions, name):
+    import uwb
+
+    if positions is not None:
+        print(f"ranges of the anchors saved to {uwb.save(positions, name)}", flush=True)
+
+
 def record(link, command, name, timeout_s):
     info = {}
     chunks = {}
@@ -240,7 +346,7 @@ def record(link, command, name, timeout_s):
         else:
             print_log(message)
             if kind == "log":
-                if f"{name}: STOPPED" in message["data"]["line"] or "refused" in message["data"]["line"]:
+                if f"{name}: STOPPED" in message["data"]["line"] or ": refused" in message["data"]["line"]:
                     stopped.set()
                 if "bench: ready" in message["data"]["line"]:
                     done.set()
@@ -437,30 +543,177 @@ def run_hold(link, base, kick, yaw, gain_percent):
         sys.exit(f"cannot analyse: {error}")
 
 
-def run_att(link, fuse, cue):
+def run_att(link, fuse, cue, survey):
     import hold_report
 
+    positions = start_positions(link, survey=survey)
     recording = record(link, f"att {round(fuse * 100)} {cue}", "att", 60)
+    save_positions(positions, "att")
     try:
         hold_report.report_att(recording)
     except ValueError as error:
         sys.exit(f"cannot analyse: {error}")
 
 
-def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_roll, lean_pitch, fuse):
+def run_heading(link, cue, survey):
+    import uwb
+
+    positions = start_positions(link, raw=True, survey=survey)
+    if positions is None:
+        sys.exit("no position from the anchors, the heading cannot be found")
+    stored = uwb.load_plan().get("mirror", False)
+    print("heading: after the signal, push the drone 40 cm or more straight toward its motors 3-4 side, without "
+          "turning it; to check which way up the plan is, stop a second, then push it toward its motors 1-3 side",
+          flush=True)
+    recording = record(link, f"att 30 {cue}", "att", 60)
+    save_positions(positions, "att")
+    found = uwb.heading_from_pushes(recording, stored)
+    if found is None:
+        sys.exit(f"the anchors saw no push of {uwb.HEADING_MIN_MOVE_M * 100:.0f} cm or more, nothing changed")
+    first, second = found["first"], found["second"]
+    print(f"the anchors saw a push of {first['length_m'] * 100:.0f} cm toward {first['toward_deg']:+.0f} deg in "
+          f"their plan, bent by {first['bend'] * 100:.0f} % of its length; the drone turned "
+          f"{found['turned_deg']:+.0f} deg on itself during the recording", flush=True)
+    if first["bend"] > uwb.HEADING_MAX_BEND:
+        sys.exit("the push was not straight (stop between two pushes), nothing changed")
+    if abs(found["turned_deg"]) > uwb.HEADING_MAX_TURN_DEG:
+        sys.exit(f"the drone turned more than {uwb.HEADING_MAX_TURN_DEG:.0f} deg on itself, nothing changed")
+    if second is None:
+        print(f"one push only: the plan stays {'mirrored' if stored else 'the right way up'}, as it was", flush=True)
+    else:
+        print(f"then a push of {second['length_m'] * 100:.0f} cm toward {second['toward_deg']:+.0f} deg, a turn of "
+              f"{found['turn_deg']:+.0f} deg (+90: the plan is the right way up, -90: mirrored)", flush=True)
+        if not found["square"] or second["bend"] > uwb.HEADING_MAX_BEND:
+            sys.exit("the second push was not straight and at a right angle to the first, nothing changed")
+    print(f"the anchors' plan is {'mirrored' if found['mirror'] else 'the right way up'} and the motors 3-4 side "
+          f"points at {found['heading_deg']:+.0f} deg in it", flush=True)
+    uwb.save_heading(found["mirror"], found["heading_deg"])
+    print(f"saved to {uwb.anchors_path()}", flush=True)
+
+
+PROBE_HOLD_MS = 3000
+CEILING_SAMPLES = 4
+CEILING_MAX_AGE_S = 0.4
+CEILING_UNDER_ANCHORS_M = 0.15
+HEIGHT_STEP_S = 0.25
+
+
+def watch_ceiling(link, positions, ceiling_m):
+    import uwb
+
+    floor = uwb.floor_gap(positions, LINK_CHECK_S)
+    if floor is None:
+        sys.exit("ceiling: no position from the anchors to take the floor from, nothing was started")
+    if ceiling_m > floor - CEILING_UNDER_ANCHORS_M:
+        ceiling_m = floor - CEILING_UNDER_ANCHORS_M
+    print(f"ceiling: the anchors are {floor * 100:.0f} cm over the drone as it stands; it is called down if they see "
+          f"it {ceiling_m * 100:.0f} cm up", flush=True)
+    state = {"called": False}
+
+    def watch():
+        while link.running and positions.running and not state["called"]:
+            time.sleep(0.02)
+            recent = positions.solved[-CEILING_SAMPLES:]
+            if len(recent) < CEILING_SAMPLES or time.time() - recent[0][0] > CEILING_MAX_AGE_S:
+                continue
+            height = floor - uwb.gap_m(sum(row[3] for row in recent) / CEILING_SAMPLES)
+            if height > ceiling_m:
+                state["called"] = True
+                for _ in range(3):
+                    link.send({"cmd": "land"})
+                    time.sleep(0.02)
+                print(f"ceiling: the anchors see the drone {height * 100:.0f} cm up, it is called down", flush=True)
+
+    threading.Thread(target=watch, daemon=True).start()
+    return floor, state
+
+
+def report_height(positions, floor, since, until):
+    import uwb
+
+    seen = uwb.heights(positions, floor, since, until, HEIGHT_STEP_S)
+    known = [h for h in seen if h is not None]
+    if not known:
+        return
+    print(f"height by the anchors, every {HEIGHT_STEP_S} s from the command on, cm (a few cm off as the drone moves "
+          "sideways): " + " ".join("-" if h is None else f"{h * 100:+.0f}" for h in seen), flush=True)
+    print(f"height by the anchors: {max(known) * 100:.0f} cm at most", flush=True)
+
+
+def learn_heading(recording):
+    import uwb
+
+    found = uwb.heading_from_flight(recording)
+    if found is None:
+        print("heading: too few positions from the anchors at the top, nothing changed", flush=True)
+        return
+    print(f"heading: the drone's tilt explains the path the anchors saw within {found['misfit_m'] * 100:.1f} cm, at a "
+          f"scale of {found['scale']:.2f}, over {found['positions']} positions taken {found['delay_s'] * 1000:.0f} ms "
+          f"late; without the tilt {found['trend_misfit_m'] * 100:.1f} cm, with the plan the other way up "
+          f"{found['other_misfit_m'] * 100:.1f} cm", flush=True)
+    print(f"heading: the anchors' plan is {'mirrored' if found['mirror'] else 'the right way up'} and the motors 3-4 "
+          f"side points at {found['heading_deg']:+.0f} deg in it", flush=True)
+    print(f"heading: left to itself the drone is pushed {found['pushed_mps2'][0]:+.2f} m/s2 toward motors 3-4 and "
+          f"{found['pushed_mps2'][1]:+.2f} toward motors 1-3; it would not drift at roll {found['level_deg'][0]:+.1f} "
+          f"pitch {found['level_deg'][1]:+.1f} deg", flush=True)
+    if not found["sure"]:
+        print("heading: not sure enough of it, nothing changed", flush=True)
+        return
+    uwb.save_heading(found["mirror"], found["heading_deg"])
+    print(f"heading: saved to {uwb.anchors_path()}", flush=True)
+
+
+def check_heading(recording):
+    import uwb
+
+    found = uwb.heading_from_flight(recording)
+    if found is None or found["mirror"] or not found["sure"]:
+        print("heading: this flight does not say enough about it to check the one in use", flush=True)
+        return
+    print(f"heading: by this flight the one in use is {found['heading_deg']:+.0f} deg off (the tilt explains the path "
+          f"within {found['misfit_m'] * 100:.1f} cm, at a scale of {found['scale']:.2f})", flush=True)
+
+
+def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_roll, lean_pitch, fuse, place, place_lean,
+            survey, probe, ceiling_cm):
     import hold_report
+    import uwb
 
     if reset_trim and os.path.exists(trim_path()):
         os.remove(trim_path())
     trim, origin = load_trim()
     print("motors trimmed by " + " ".join(f"{value * 100:+.1f}" for value in trim) + f" % ({origin})", flush=True)
     send_gains(link, gain_percent, trim)
+    if probe > 0:
+        place = 0.0
+        if hold_ms < PROBE_HOLD_MS:
+            hold_ms = PROBE_HOLD_MS
+            print(f"probe: the top is held {hold_ms} ms, the time the leans take", flush=True)
+    positions = start_positions(link, raw=probe > 0, survey=survey)
+    check_links(positions, place > 0 or probe > 0)
+    floor = None
+    if positions is not None and positions.count > 0:
+        floor = uwb.floor_gap(positions, LINK_CHECK_S)
+    if ceiling_cm > 0:
+        if positions is None:
+            sys.exit("ceiling: no position from the anchors, nothing was started")
+        floor, _ = watch_ceiling(link, positions, ceiling_cm / 100.0)
+    started = time.time()
     recording = record(link, f"hop {top} {hold_ms} {lift} {round(lean_roll * 10)} {round(lean_pitch * 10)} "
-                             f"{round(fuse * 100)}", "hop", 50)
+                             f"{round(fuse * 100)} {round(place * 100)} {round(place_lean * 10)} {round(probe * 10)}",
+                       "hop", 50)
+    save_positions(positions, "hop")
+    flown_s = (recording["pre_ms"] + recording["pulse_ms"] + recording["rest_ms"]) / 1000.0 + 3.0
     try:
         result = hold_report.report_hop(recording)
     except ValueError as error:
         sys.exit(f"cannot analyse: {error}")
+    if floor is not None:
+        report_height(positions, floor, started, started + flown_s)
+    if probe > 0:
+        learn_heading(recording)
+    elif positions is not None:
+        check_heading(recording)
     learned = None if keep_trim or result["cut"] else learn_trim(recording, trim)
     if learned is None:
         print("trim kept as it was" + (" (the hop was cut)" if result["cut"] else ""), flush=True)
@@ -478,7 +731,7 @@ def main():
     signal.signal(signal.SIGINT, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     parser = argparse.ArgumentParser(description="drone wifi link")
-    parser.add_argument("action", nargs="?", default="console", choices=["console", "logs", "cmd", "ota", "reboot", "ident", "spin", "hold", "hop", "att"])
+    parser.add_argument("action", nargs="?", default="console", choices=["console", "logs", "cmd", "ota", "reboot", "ident", "spin", "hold", "hop", "att", "heading"])
     parser.add_argument("command", nargs="?", help="for cmd: the bench command, quoted")
     parser.add_argument("--ip")
     parser.add_argument("--no-build", action="store_true")
@@ -501,6 +754,22 @@ def main():
                         help="for att and hop: how fast the accelerometer pulls the angle, per second (0.3 by "
                              "default; for hop, 0 leaves the angle to the gyro alone and only records the "
                              "accelerometer)")
+    parser.add_argument("--place", type=float, default=0.0,
+                        help="for hop: how hard the drone holds the place it takes off from, by the anchors, in "
+                             "rad/s (0: the position is only followed and recorded; 1.5 to start with)")
+    parser.add_argument("--place-lean", type=float, default=2.0,
+                        help="for hop: the most the drone leans to hold its place, degrees (2 by default, 4 at "
+                             "most)")
+    parser.add_argument("--probe", type=float, default=0.0,
+                        help="for hop: degrees the drone leans by itself at the top, each way in pitch then in "
+                             "roll, so that its heading in the anchors' plan is worked out from the flight (0: "
+                             "none; 5 to start with, 6 at most; the place is not held meanwhile)")
+    parser.add_argument("--ceiling", type=float, default=0.0,
+                        help="for hop: centimetres up, as the anchors see it, over which the drone is called down "
+                             "before its time (0: no ceiling; never closer than 15 cm under the anchors)")
+    parser.add_argument("--keep-plan", action="store_true",
+                        help="for hop, att and heading: do not let the anchors measure each other first, place "
+                             "them by the distances of the last time")
     parser.add_argument("--cue", type=int, default=0,
                         help="for att: duty motor 1 turns at for 200 ms when the recording starts, as a signal "
                              "(0: no motor at all; 30 at most; the supply is not checked for it)")
@@ -532,9 +801,12 @@ def main():
         run_hold(link, 45 if args.base is None else args.base, args.kick, args.yaw, args.gain)
     elif args.action == "hop":
         run_hop(link, args.top, args.hold_ms, args.lift, args.gain, args.reset_trim, args.keep_trim,
-                args.lean_roll, args.lean_pitch, FUSE_PER_S if args.fuse is None else args.fuse)
+                args.lean_roll, args.lean_pitch, FUSE_PER_S if args.fuse is None else args.fuse, args.place,
+                args.place_lean, not args.keep_plan, args.probe, args.ceiling)
     elif args.action == "att":
-        run_att(link, FUSE_PER_S if args.fuse is None else args.fuse, args.cue)
+        run_att(link, FUSE_PER_S if args.fuse is None else args.fuse, args.cue, not args.keep_plan)
+    elif args.action == "heading":
+        run_heading(link, args.cue, not args.keep_plan)
     elif args.action == "reboot":
         link.send({"reboot": True})
         time.sleep(0.5)

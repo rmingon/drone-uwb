@@ -199,6 +199,7 @@ def attitude(recording, flight_gain=None):
             up = [v / length for v in pulled]
         out.append({
             "t": (block + 1) * every * dt,
+            "duty": sum(sum(samples[i][4:8]) for i in indexes) / (4.0 * len(indexes)),
             "phase": phase,
             "moving": moving,
             "norm": norm,
@@ -206,8 +207,86 @@ def attitude(recording, flight_gain=None):
             "fused": up_angles(up),
             "dead": up_angles(dead),
             "firmware": (row[3] / recording["units_per_deg"], row[4] / recording["units_per_deg"]),
+            "height": row[5] / recording["units_per_m"] if len(row) > 5 and recording.get("baro") else None,
+            "lift": sum(a * u for a, u in zip(accel, up)) / weight - 1.0,
+            "position": (row[6] / 1000.0, row[7] / 1000.0) if len(row) > 8 and row[8] >= 0 else None,
+            "position_age_s": row[8] / 1000.0 if len(row) > 8 and row[8] >= 0 else None,
+            "estimate": (row[9] / 1000.0, row[10] / 1000.0) if len(row) > 14 else None,
+            "speed": (row[11] / 1000.0, row[12] / 1000.0) if len(row) > 14 else None,
+            "lean": (row[13] / recording["units_per_deg"], row[14] / recording["units_per_deg"])
+            if len(row) > 14 else None,
         })
     return out
+
+
+def report_height(rows, step_s, out):
+    if not rows or rows[0]["height"] is None:
+        return {}
+    block_s = rows[0]["t"]
+    step = max(1, round(step_s / block_s))
+    changes = sum(1 for before, after in zip(rows, rows[1:]) if after["height"] != before["height"])
+    print(f"height from the barometer, {changes / (len(rows) * block_s):.0f} new readings a second:", file=out)
+    print("   time   height (cm)   spread (cm)   pushed up (g)   motors", file=out)
+    table = []
+    for begin in range(0, len(rows) - step + 1, step):
+        chunk = rows[begin:begin + step]
+        heights = [row["height"] * 100.0 for row in chunk]
+        mean = sum(heights) / len(heights)
+        spread = (sum((h - mean) ** 2 for h in heights) / len(heights)) ** 0.5
+        lift = sum(row["lift"] for row in chunk) / len(chunk)
+        duty = sum(row["duty"] for row in chunk) / len(chunk)
+        table.append({"t": chunk[-1]["t"], "height_cm": mean, "spread_cm": spread, "lift_g": lift, "duty": duty})
+        print(f"  {chunk[-1]['t']:5.2f}      {mean:+7.1f}        {spread:5.1f}          {lift:+5.2f}    {duty:5.1f}",
+              file=out)
+    return {"table": table, "readings_per_s": changes / (len(rows) * block_s)}
+
+
+def report_position(rows, step_s, out, recording=None):
+    known = [row for row in rows if row["position"] is not None]
+    if not known:
+        return {}
+    block_s = rows[0]["t"]
+    origin = known[0]["position"]
+    changes = sum(1 for before, after in zip(known, known[1:]) if after["position"] != before["position"])
+    print(f"position from the anchors, {changes / (len(known) * block_s):.0f} new ones a second, in cm from "
+          "where it started, x toward motors 3-4 and y toward motors 1-3 as the drone stood when the heading "
+          "was surveyed:", file=out)
+    print("   time       x       y   spread   oldest (ms)", file=out)
+    step = max(1, round(step_s / block_s))
+    table = []
+    for begin in range(0, len(rows) - step + 1, step):
+        chunk = [row for row in rows[begin:begin + step] if row["position"] is not None]
+        if not chunk:
+            continue
+        xs = [(row["position"][0] - origin[0]) * 100.0 for row in chunk]
+        ys = [(row["position"][1] - origin[1]) * 100.0 for row in chunk]
+        mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+        spread = (sum((x - mx) ** 2 + (y - my) ** 2 for x, y in zip(xs, ys)) / len(xs)) ** 0.5
+        oldest = max(row["position_age_s"] for row in chunk) * 1000.0
+        table.append({"t": chunk[-1]["t"], "x_cm": mx, "y_cm": my, "spread_cm": spread, "oldest_ms": oldest})
+        print(f"  {chunk[-1]['t']:5.2f}  {mx:+6.1f}  {my:+6.1f}    {spread:5.1f}        {oldest:5.0f}", file=out)
+    result = {"table": table, "new_per_s": changes / (len(known) * block_s)}
+    followed = [row for row in rows if row["estimate"] is not None and row["phase"] & FREE
+                and not row["phase"] & SETTLE]
+    if followed:
+        capture_s = (recording or {}).get("position_capture_ms", 0) / 1000.0
+        home = followed[min(len(followed) - 1, round(capture_s / block_s))]["estimate"]
+        print(f"the drone's own figure in flight, from the anchors and its tilt, in cm from the place it held (where "
+              f"it was {capture_s:.1f} s after leaving the floor), and the lean it asked for to come back:", file=out)
+        print("   time   anchors x     y   figure x     y   speed x     y (cm/s)   lean roll  pitch (deg)", file=out)
+        for row in followed[step - 1::step]:
+            seen = row["position"] or home
+            print(f"  {row['t']:5.2f}     {(seen[0] - home[0]) * 100:+6.1f} {(seen[1] - home[1]) * 100:+6.1f}    "
+                  f"{(row['estimate'][0] - home[0]) * 100:+6.1f} {(row['estimate'][1] - home[1]) * 100:+6.1f}   "
+                  f"{row['speed'][0] * 100:+6.1f} {row['speed'][1] * 100:+6.1f}              "
+                  f"{row['lean'][0]:+5.2f}  {row['lean'][1]:+5.2f}", file=out)
+        away = [math.hypot(row["estimate"][0] - home[0], row["estimate"][1] - home[1]) * 100.0 for row in followed]
+        result["away_cm"] = max(away)
+        result["end_cm"] = ((followed[-1]["estimate"][0] - home[0]) * 100.0,
+                            (followed[-1]["estimate"][1] - home[1]) * 100.0)
+        print(f"furthest from the place it held: {max(away):.0f} cm; at the end {result['end_cm'][0]:+.0f} cm toward "
+              f"motors 3-4 and {result['end_cm'][1]:+.0f} cm toward motors 1-3", file=out)
+    return result
 
 
 def pair(values):
@@ -242,7 +321,8 @@ def report_att(recording, out=sys.stdout):
     still = [row for index, row in enumerate(rows)
              if index + 1 >= need and row["accel"] is not None
              and all(r["moving"] < STILL_DPS and abs(r["norm"] - 1.0) < STILL_G for r in rows[index + 1 - need:index + 1])]
-    result = {"replay_deg": replay, "still": len(still)}
+    result = {"replay_deg": replay, "still": len(still), "height": report_height(rows, ATT_STEP_S, out),
+              "position": report_position(rows, ATT_STEP_S, out, recording)}
     if still:
         result["fused_deg"] = max(off(row["firmware"], row["accel"]) for row in still)
         result["dead_deg"] = max(off(row["dead"], row["accel"]) for row in still)
@@ -272,7 +352,8 @@ def report_attitude_of_hop(recording, out):
     replay = max(off(row["fused"], row["firmware"]) for row in rows)
     print(f"the drone's own figure and its replay here agree within {replay:.2f} deg", file=out)
     flying = [row for row in rows if row["phase"] & FREE and not row["phase"] & 0x8C and row["accel"] is not None]
-    result = {"replay_deg": replay}
+    result = {"replay_deg": replay, "height": report_height(rows, HOP_STEP_S, out),
+              "position": report_position(rows, HOP_STEP_S, out, recording)}
     if flying:
         seen = [sum(row["accel"][axis] for row in flying) / len(flying) for axis in range(2)]
         held = [sum(row["firmware"][axis] for row in flying) / len(flying) for axis in range(2)]
