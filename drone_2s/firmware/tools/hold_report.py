@@ -215,6 +215,9 @@ def attitude(recording, flight_gain=None):
             "speed": (row[11] / 1000.0, row[12] / 1000.0) if len(row) > 14 else None,
             "lean": (row[13] / recording["units_per_deg"], row[14] / recording["units_per_deg"])
             if len(row) > 14 else None,
+            "climb": (row[15] / 1000.0, row[16] / 1000.0, row[17] / 1000.0,
+                      row[18] / recording.get("units_per_duty", 100.0)) if len(row) > 18 else None,
+            "supply": row[19] / 1000.0 if len(row) > 19 and row[19] > 0 else None,
         })
     return out
 
@@ -271,6 +274,12 @@ def report_position(rows, step_s, out, recording=None):
     if followed:
         capture_s = (recording or {}).get("position_capture_ms", 0) / 1000.0
         home = followed[min(len(followed) - 1, round(capture_s / block_s))]["estimate"]
+        moved = (recording or {}).get("position_moved") or [0.0, 0.0]
+        home = (home[0] + moved[0], home[1] + moved[1])
+        if moved[0] or moved[1]:
+            print(f"once in the air the anchors saw the drone {moved[0] * 100:+.0f} cm toward motors 3-4 and "
+                  f"{moved[1] * 100:+.0f} cm toward motors 1-3 of where they saw it on the floor: the place on the "
+                  "floor was wrong, the place held is counted from the corrected one", file=out)
         where = f"where it was {capture_s:.1f} s after leaving the floor" if capture_s > 0 else "where it left the floor"
         print(f"the drone's own figure in flight, from the anchors and its tilt, in cm from the place it held ({where}), "
               f"and the lean it asked for to come back:", file=out)
@@ -288,6 +297,29 @@ def report_position(rows, step_s, out, recording=None):
         print(f"furthest from the place it held: {max(away):.0f} cm; at the end {result['end_cm'][0]:+.0f} cm toward "
               f"motors 3-4 and {result['end_cm'][1]:+.0f} cm toward motors 1-3", file=out)
     return result
+
+
+def report_climb(rows, step_s, out, recording):
+    target = recording.get("height_cm", 0)
+    followed = [row for row in rows if row["climb"] is not None and row["phase"] & FREE and not row["phase"] & SETTLE]
+    if not target or not followed:
+        return {}
+    block_s = rows[0]["t"]
+    step = max(1, round(step_s / block_s))
+    ramp = recording.get("height_ramp", 0)
+    aim = f"duty rising {ramp:.1f}/255 a second, brought down at {target:.0f} cm," if ramp else f"to climb to {target:.0f} cm"
+    print(f"height, {aim} with {recording.get('height_duty', 0):.0f}/255 more at most: what the "
+          f"anchors see, the drone's own figure, and the duty it adds", file=out)
+    print("   time   anchors (cm)   figure (cm)   speed (cm/s)   duty added   motors   battery (V)", file=out)
+    for row in followed[step - 1::step]:
+        seen, figure, speed, added = row["climb"]
+        supply = "    -" if row["supply"] is None else f"{row['supply']:5.2f}"
+        print(f"  {row['t']:5.2f}       {seen * 100:+6.1f}        {figure * 100:+6.1f}         {speed * 100:+6.1f}       "
+              f"{added:+6.2f}    {row['duty']:5.1f}         {supply}", file=out)
+    highest = max(row["climb"][1] for row in followed)
+    most = max(row["climb"][3] for row in followed)
+    print(f"highest by its own figure: {highest * 100:.0f} cm; most duty added: {most:+.1f}", file=out)
+    return {"highest_cm": highest * 100.0, "most_duty": most}
 
 
 def pair(values):
@@ -354,7 +386,8 @@ def report_attitude_of_hop(recording, out):
     print(f"the drone's own figure and its replay here agree within {replay:.2f} deg", file=out)
     flying = [row for row in rows if row["phase"] & FREE and not row["phase"] & 0x8C and row["accel"] is not None]
     result = {"replay_deg": replay, "height": report_height(rows, HOP_STEP_S, out),
-              "position": report_position(rows, HOP_STEP_S, out, recording)}
+              "position": report_position(rows, HOP_STEP_S, out, recording),
+              "climb": report_climb(rows, HOP_STEP_S, out, recording)}
     if flying:
         seen = [sum(row["accel"][axis] for row in flying) / len(flying) for axis in range(2)]
         held = [sum(row["firmware"][axis] for row in flying) / len(flying) for axis in range(2)]

@@ -9,12 +9,13 @@ import time
 
 PORT = 7051
 MAX_AGE_S = 0.2
-MAX_JUMP_M = 0.3
+MAX_JUMP_M = 0.2
 MAX_BLUR_DB = 9.0
 JUMP_MEMORY_S = 0.5
 HELLO_WAIT_S = 7.0
 SURVEY_MAX_S = 20.0
 SURVEY_MIN_MEASURES = 4
+SURVEY_MAX_BLUR_DB = 6.5
 PAIRS = ((1, 2), (1, 3), (2, 3))
 
 
@@ -390,7 +391,9 @@ class Positions:
                 self.address[source[0]] = message["data"].get("address")
             elif kind == "peer":
                 anchor, peer = self.address.get(source[0]), message["data"].get("address")
-                if anchor in self.anchors and peer in self.anchors and anchor != peer:
+                rx, fp = message["data"].get("rx_power"), message["data"].get("fp_power")
+                clear = rx is None or fp is None or rx - fp <= SURVEY_MAX_BLUR_DB
+                if anchor in self.anchors and peer in self.anchors and anchor != peer and clear:
                     self.peers.append([time.time(), anchor, peer, message["data"]["raw_range"]])
             elif kind == "range":
                 anchor = self.address.get(source[0])

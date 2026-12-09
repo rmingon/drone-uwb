@@ -10,6 +10,7 @@
 #include "pins.h"
 
 static const int SAMPLE_COUNT = 16;
+static const int FAST_SAMPLE_COUNT = 4;
 static const adc_atten_t ATTENUATION = ADC_ATTEN_DB_12;
 
 static adc_oneshot_unit_handle_t s_unit;
@@ -45,6 +46,27 @@ float battery_read_volts(void) {
     int samples = 0;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     for (int i = 0; i < SAMPLE_COUNT; i++) {
+        int mv = 0;
+        if (adc_oneshot_get_calibrated_result(s_unit, s_calibration, s_channel, &mv) == ESP_OK) {
+            sum_mv += mv;
+            samples++;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    if (samples == 0) {
+        return 0.0f;
+    }
+    const float pin_volts = (float)sum_mv / samples / 1000.0f;
+    return pin_volts * (BAT_DIVIDER_TOP_OHMS + BAT_DIVIDER_BOTTOM_OHMS) / BAT_DIVIDER_BOTTOM_OHMS * BAT_CALIBRATION;
+}
+
+float battery_read_volts_fast(void) {
+    int sum_mv = 0;
+    int samples = 0;
+    if (xSemaphoreTake(s_lock, 0) != pdTRUE) {
+        return 0.0f;
+    }
+    for (int i = 0; i < FAST_SAMPLE_COUNT; i++) {
         int mv = 0;
         if (adc_oneshot_get_calibrated_result(s_unit, s_calibration, s_channel, &mv) == ESP_OK) {
             sum_mv += mv;

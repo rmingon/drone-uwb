@@ -245,15 +245,20 @@ def survey_anchors(link, positions):
     while time.time() < end and positions.count == seen:
         time.sleep(0.1)
     time.sleep(SURVEY_SETTLE_S)
-    kept = "the plan keeps the distances of the last time, " + ", ".join(
-        f"{a}-{b} {d:.2f} m" for (a, b), d in zip(uwb.PAIRS, stored))
     few = [f"{a}-{b} ({count})" for (a, b), (count, _) in found.items() if count < uwb.SURVEY_MIN_MEASURES]
-    if few:
-        print("anchors: too few measures between " + ", ".join(few) + "; " + kept, flush=True)
+    if len(few) == len(uwb.PAIRS):
+        print("anchors: too few clear measures between them; the plan keeps the distances of the last time, "
+              + ", ".join(f"{a}-{b} {d:.2f} m" for (a, b), d in zip(uwb.PAIRS, stored)), flush=True)
         return
-    distances = [found[pair][1] for pair in uwb.PAIRS]
+    distances = [found[pair][1] if found[pair][0] >= uwb.SURVEY_MIN_MEASURES else old
+                 for pair, old in zip(uwb.PAIRS, stored)]
+    if few:
+        print("anchors: too few clear measures between " + ", ".join(few) + ", that distance keeps its last value; "
+              "if one of the two was moved, clear the way between them", flush=True)
     if not uwb.makes_triangle(distances):
-        print("anchors: " + ", ".join(f"{d:.2f}" for d in distances) + " m make no triangle; " + kept, flush=True)
+        print("anchors: " + ", ".join(f"{d:.2f}" for d in distances) + " m make no triangle; the plan keeps the "
+              "distances of the last time, " + ", ".join(f"{a}-{b} {d:.2f} m" for (a, b), d in zip(uwb.PAIRS, stored)),
+              flush=True)
         return
     plan = uwb.save_distances(distances)
     positions.place_anchors(distances)
@@ -275,7 +280,7 @@ def start_positions(link, raw=False, survey=True):
         now = time.time()
         if now - state["sent"] >= POSITION_PERIOD_S:
             state["sent"] = now
-            link.send({"pos": [round(x * 1000), round(y * 1000)]})
+            link.send({"pos": [round(x * 1000), round(y * 1000), round(uwb.gap_m(z2) * 1000) if z2 > 0 else -1]})
 
     try:
         positions = uwb.Positions(forward, raw)
@@ -677,7 +682,7 @@ def check_heading(recording):
 
 
 def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_roll, lean_pitch, fuse, place, place_lean,
-            survey, probe, ceiling_cm):
+            survey, probe, ceiling_cm, height_cm, height_duty, ramp):
     import hold_report
     import uwb
 
@@ -702,7 +707,8 @@ def run_hop(link, top, hold_ms, lift, gain_percent, reset_trim, keep_trim, lean_
         floor, _ = watch_ceiling(link, positions, ceiling_cm / 100.0)
     started = time.time()
     recording = record(link, f"hop {top} {hold_ms} {lift} {round(lean_roll * 10)} {round(lean_pitch * 10)} "
-                             f"{round(fuse * 100)} {round(place * 100)} {round(place_lean * 10)} {round(probe * 10)}",
+                             f"{round(fuse * 100)} {round(place * 100)} {round(place_lean * 10)} {round(probe * 10)} "
+                             f"{round(height_cm)} {round(height_duty)} {round(ramp * 10)}",
                        "hop", 50)
     save_positions(positions, "hop")
     flown_s = (recording["pre_ms"] + recording["pulse_ms"] + recording["rest_ms"]) / 1000.0 + 3.0
@@ -769,6 +775,15 @@ def main():
     parser.add_argument("--ceiling", type=float, default=0.0,
                         help="for hop: centimetres up, as the anchors see it, over which the drone is called down "
                              "before its time (0: no ceiling; never closer than 15 cm under the anchors)")
+    parser.add_argument("--height", type=float, default=0.0,
+                        help="for hop, with --place: centimetres the drone climbs to and stays at, by the height the "
+                             "anchors see it at (0: the duty of --top is kept, as before; 40 at most)")
+    parser.add_argument("--height-duty", type=float, default=8.0,
+                        help="for hop with --height: the most duty it may add to --top to climb (20 at most)")
+    parser.add_argument("--ramp", type=float, default=0.0,
+                        help="for hop with --height: no height loop; the duty rises by this much each second from "
+                             "--top on, by --height-duty at most, and stops rising once the drone is 12 cm up; the "
+                             "drone is brought down when it reaches --height (0: the height loop; 10 at most)")
     parser.add_argument("--keep-plan", action="store_true",
                         help="for hop, att and heading: do not let the anchors measure each other first, place "
                              "them by the distances of the last time")
@@ -804,7 +819,7 @@ def main():
     elif args.action == "hop":
         run_hop(link, args.top, args.hold_ms, args.lift, args.gain, args.reset_trim, args.keep_trim,
                 args.lean_roll, args.lean_pitch, FUSE_PER_S if args.fuse is None else args.fuse, args.place,
-                args.place_lean, not args.keep_plan, args.probe, args.ceiling)
+                args.place_lean, not args.keep_plan, args.probe, args.ceiling, args.height, args.height_duty, args.ramp)
     elif args.action == "att":
         run_att(link, FUSE_PER_S if args.fuse is None else args.fuse, args.cue, not args.keep_plan)
     elif args.action == "heading":
