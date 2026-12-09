@@ -760,20 +760,21 @@ static const long QUIET_MAX_S = 300;
 
 static const float POS_GRAVITY_MPS2 = 9.81f;
 static const float POS_DEG_PER_RAD = 57.29578f;
-static const float POS_PULL_POSITION_PER_S = 8.0f;
-static const float POS_PULL_SPEED_PER_S2 = 20.0f;
-static const float POS_PULL_BIAS_PER_S3 = 16.0f;
+static const float POS_NOISE_PUSH = 0.01f;
+static const float POS_NOISE_BIAS = 0.003f;
+static const float POS_NOISE_ANCHORS_M = 0.15f;
+static const float POS_START_PLACE_M = 0.03f;
+static const float POS_START_SPEED_MPS = 0.3f;
+static const float POS_START_BIAS_MPS2 = 0.5f;
 static const float POS_DELAY_S = 0.06f;
-static const float POS_MAX_GAP_S = 0.1f;
 static const float POS_MAX_JUMP_M = 0.3f;
 static const float POS_MAX_BIAS_MPS2 = 0.7f;
+static const float POS_MAX_BIAS_LEAN_DEG = 3.0f;
 static const long POS_DEFAULT_LEAN_TENTHS = 20;
 static const long POS_MAX_LEAN_TENTHS = 40;
 static const float POS_MAX_AWAY_M = 0.8f;
 static const float POS_DAMPING = 0.8f;
 static const float POS_GROUND_BLEND = 0.1f;
-static const int64_t POS_CAPTURE_US = 800000;
-static const int64_t POS_CAPTURE_MEAN_US = 200000;
 static const int64_t POS_STALE_US = 300000;
 static const long POS_MAX_LOOP_HUNDREDTHS = 300;
 static const long HOP_MAX_PROBE_TENTHS = 60;
@@ -783,12 +784,59 @@ static const uint32_t HOP_PROBE_STEPS = 8;
 static const float HOP_PROBE_SIGNS[4] = {1.0f, -1.0f, -1.0f, 1.0f};
 
 struct PositionHold {
-    bool known, leaving, flying;
-    uint32_t seen, refused, summed, found_again;
-    int64_t fresh_us, left_us;
-    float sum[2];
+    bool known, flying;
+    uint32_t seen, refused, found_again;
+    int64_t fresh_us;
     float ground[2], target[2], position[2], speed[2], bias[2], lean[2], leaned, away;
+    float cov[2][3][3];
 };
+
+static void position_unsure(float cov[3][3]) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            cov[i][j] = 0;
+        }
+    }
+    cov[0][0] = POS_START_PLACE_M * POS_START_PLACE_M;
+    cov[1][1] = POS_START_SPEED_MPS * POS_START_SPEED_MPS;
+    cov[2][2] = POS_START_BIAS_MPS2 * POS_START_BIAS_MPS2;
+}
+
+static void position_predict(float cov[3][3], float dt) {
+    const float half = 0.5f * dt * dt;
+    float moved[3][3];
+    for (int j = 0; j < 3; j++) {
+        moved[0][j] = cov[0][j] + dt * cov[1][j] + half * cov[2][j];
+        moved[1][j] = cov[1][j] + dt * cov[2][j];
+        moved[2][j] = cov[2][j];
+    }
+    for (int i = 0; i < 3; i++) {
+        cov[i][0] = moved[i][0] + dt * moved[i][1] + half * moved[i][2];
+        cov[i][1] = moved[i][1] + dt * moved[i][2];
+        cov[i][2] = moved[i][2];
+    }
+    cov[0][0] += POS_NOISE_PUSH * dt * dt * dt / 3.0f;
+    cov[0][1] += POS_NOISE_PUSH * dt * dt / 2.0f;
+    cov[1][0] += POS_NOISE_PUSH * dt * dt / 2.0f;
+    cov[1][1] += POS_NOISE_PUSH * dt;
+    cov[2][2] += POS_NOISE_BIAS * dt;
+}
+
+static void position_correct(float cov[3][3], float error, float change[3]) {
+    float seen[3];
+    for (int i = 0; i < 3; i++) {
+        seen[i] = cov[i][0] - POS_DELAY_S * cov[i][1];
+    }
+    const float spread = seen[0] - POS_DELAY_S * seen[1] + POS_NOISE_ANCHORS_M * POS_NOISE_ANCHORS_M;
+    for (int i = 0; i < 3; i++) {
+        change[i] = seen[i] / spread * error;
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            cov[i][j] -= seen[i] / spread * seen[j];
+        }
+    }
+}
 
 static void position_start(PositionHold *hold) {
     *hold = {};
@@ -804,7 +852,7 @@ static void position_step(PositionHold *hold, bool free, const float angle_deg[2
     const int64_t now = esp_timer_get_time();
     hold->lean[0] = hold->lean[1] = 0;
     const float tilt_deg[2] = {angle_deg[1] - level_deg[1], -(angle_deg[0] - level_deg[0])};
-    if (!hold->flying && !hold->leaving) {
+    if (!hold->flying) {
         if (fresh) {
             for (int k = 0; k < 2; k++) {
                 hold->ground[k] = hold->known ? hold->ground[k] + POS_GROUND_BLEND * (measured[k] - hold->ground[k])
@@ -816,42 +864,27 @@ static void position_step(PositionHold *hold, bool free, const float angle_deg[2
             hold->position[k] = hold->target[k] = hold->ground[k];
         }
         if (free && hold->known) {
-            hold->leaving = true;
-            hold->left_us = now;
-        }
-    } else if (!hold->flying) {
-        for (int k = 0; k < 2; k++) {
-            hold->speed[k] += POS_GRAVITY_MPS2 * tilt_deg[k] / POS_DEG_PER_RAD * dt;
-        }
-        if (fresh && now - hold->left_us >= POS_CAPTURE_US - POS_CAPTURE_MEAN_US) {
-            hold->sum[0] += measured[0];
-            hold->sum[1] += measured[1];
-            hold->summed++;
-        }
-        if (hold->summed > 0) {
-            for (int k = 0; k < 2; k++) {
-                hold->position[k] = hold->target[k] = hold->sum[k] / hold->summed;
-            }
-        }
-        if (now - hold->left_us >= POS_CAPTURE_US && hold->summed > 0) {
             hold->flying = true;
             hold->fresh_us = now;
+            position_unsure(hold->cov[0]);
+            position_unsure(hold->cov[1]);
         }
     } else {
         for (int k = 0; k < 2; k++) {
             const float push = POS_GRAVITY_MPS2 * tilt_deg[k] / POS_DEG_PER_RAD + hold->bias[k];
             hold->position[k] += hold->speed[k] * dt + 0.5f * push * dt * dt;
             hold->speed[k] += push * dt;
+            position_predict(hold->cov[k], dt);
         }
         if (fresh && now - hold->fresh_us >= POS_STALE_US) {
             for (int k = 0; k < 2; k++) {
                 hold->position[k] = measured[k] + hold->speed[k] * POS_DELAY_S;
                 hold->bias[k] = 0;
+                position_unsure(hold->cov[k]);
             }
             hold->fresh_us = now;
             hold->found_again++;
         } else if (fresh) {
-            const float gap = fminf(POS_MAX_GAP_S, fmaxf(dt, (now - hold->fresh_us) / 1e6f));
             float error[2];
             bool believed = true;
             for (int k = 0; k < 2; k++) {
@@ -860,10 +893,11 @@ static void position_step(PositionHold *hold, bool free, const float angle_deg[2
             }
             if (believed) {
                 for (int k = 0; k < 2; k++) {
-                    hold->position[k] += POS_PULL_POSITION_PER_S * gap * error[k];
-                    hold->speed[k] += POS_PULL_SPEED_PER_S2 * gap * error[k];
-                    hold->bias[k] = fmaxf(-POS_MAX_BIAS_MPS2,
-                                          fminf(POS_MAX_BIAS_MPS2, hold->bias[k] + POS_PULL_BIAS_PER_S3 * gap * error[k]));
+                    float change[3];
+                    position_correct(hold->cov[k], error[k], change);
+                    hold->position[k] += change[0];
+                    hold->speed[k] += change[1];
+                    hold->bias[k] = fmaxf(-POS_MAX_BIAS_MPS2, fminf(POS_MAX_BIAS_MPS2, hold->bias[k] + change[2]));
                 }
                 hold->fresh_us = now;
             } else {
@@ -875,9 +909,10 @@ static void position_step(PositionHold *hold, bool free, const float angle_deg[2
         if (loop_rad_s > 0 && now - hold->fresh_us < POS_STALE_US) {
             float wanted_deg[2];
             for (int k = 0; k < 2; k++) {
-                const float push = -loop_rad_s * loop_rad_s * off[k] - 2.0f * POS_DAMPING * loop_rad_s * hold->speed[k] -
-                                   hold->bias[k];
-                wanted_deg[k] = fmaxf(-max_lean_deg, fminf(max_lean_deg, push / POS_GRAVITY_MPS2 * POS_DEG_PER_RAD));
+                const float back = -loop_rad_s * loop_rad_s * off[k] - 2.0f * POS_DAMPING * loop_rad_s * hold->speed[k];
+                const float against = -hold->bias[k] / POS_GRAVITY_MPS2 * POS_DEG_PER_RAD;
+                wanted_deg[k] = fmaxf(-max_lean_deg, fminf(max_lean_deg, back / POS_GRAVITY_MPS2 * POS_DEG_PER_RAD)) +
+                                fmaxf(-POS_MAX_BIAS_LEAN_DEG, fminf(POS_MAX_BIAS_LEAN_DEG, against));
             }
             hold->lean[0] = -wanted_deg[1];
             hold->lean[1] = wanted_deg[0];
@@ -999,7 +1034,7 @@ static void ident_dump(void) {
         cJSON_AddNumberToObject(info, "probe_deg", s_probe_deg);
         cJSON_AddNumberToObject(info, "probe_lead_ms", HOP_PROBE_LEAD_MS);
         cJSON_AddNumberToObject(info, "probe_step_ms", HOP_PROBE_STEP_MS);
-        cJSON_AddNumberToObject(info, "position_capture_ms", (double)(POS_CAPTURE_US / 1000));
+        cJSON_AddNumberToObject(info, "position_capture_ms", 0);
     }
     link_send("ident_info", info);
 
@@ -1863,9 +1898,10 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
         ESP_LOGI(TAG, "hop: the angle comes from the gyro alone, the accelerometer is only recorded");
     }
     if (position_loop > 0) {
-        ESP_LOGI(TAG, "hop: holds the place it is at %lld ms after leaving the floor, by the anchors, at %.2f rad/s, "
-                      "leaning %.1f deg at most for it, cut %.0f cm away",
-                 (long long)(POS_CAPTURE_US / 1000), position_loop, position_lean, POS_MAX_AWAY_M * 100.0f);
+        ESP_LOGI(TAG, "hop: holds the place it leaves the floor from, by the anchors, at %.2f rad/s, "
+                      "leaning %.1f deg at most to come back and %.1f more against a steady push, cut %.0f cm away",
+                 position_loop, position_lean, POS_MAX_BIAS_LEAN_DEG,
+                 POS_MAX_AWAY_M * 100.0f);
     } else if (probe_deg > 0) {
         ESP_LOGI(TAG, "hop: probes its heading, leaning %.1f deg in pitch then in roll, each way for %lu ms, from "
                       "%lu ms after the top; the place is not held, cut %.0f cm away",

@@ -271,8 +271,9 @@ def report_position(rows, step_s, out, recording=None):
     if followed:
         capture_s = (recording or {}).get("position_capture_ms", 0) / 1000.0
         home = followed[min(len(followed) - 1, round(capture_s / block_s))]["estimate"]
-        print(f"the drone's own figure in flight, from the anchors and its tilt, in cm from the place it held (where "
-              f"it was {capture_s:.1f} s after leaving the floor), and the lean it asked for to come back:", file=out)
+        where = f"where it was {capture_s:.1f} s after leaving the floor" if capture_s > 0 else "where it left the floor"
+        print(f"the drone's own figure in flight, from the anchors and its tilt, in cm from the place it held ({where}), "
+              f"and the lean it asked for to come back:", file=out)
         print("   time   anchors x     y   figure x     y   speed x     y (cm/s)   lean roll  pitch (deg)", file=out)
         for row in followed[step - 1::step]:
             seen = row["position"] or home
