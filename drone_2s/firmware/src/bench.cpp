@@ -779,8 +779,8 @@ static const int64_t POS_STALE_US = 300000;
 static const long POS_MAX_LOOP_HUNDREDTHS = 300;
 static const long HOP_MAX_PROBE_TENTHS = 60;
 static const uint32_t HOP_PROBE_LEAD_MS = 300;
-static const uint32_t HOP_PROBE_STEP_MS = 330;
-static const uint32_t HOP_PROBE_STEPS = 8;
+static const uint32_t HOP_PROBE_STEP_MS = 450;
+static const uint32_t HOP_PROBE_STEPS = 5;
 static const float HOP_PROBE_SIGNS[4] = {1.0f, -1.0f, -1.0f, 1.0f};
 
 struct PositionHold {
@@ -1903,7 +1903,7 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
                  position_loop, position_lean, POS_MAX_BIAS_LEAN_DEG,
                  POS_MAX_AWAY_M * 100.0f);
     } else if (probe_deg > 0) {
-        ESP_LOGI(TAG, "hop: probes its heading, leaning %.1f deg in pitch then in roll, each way for %lu ms, from "
+        ESP_LOGI(TAG, "hop: probes its heading, leaning %.1f deg in pitch and, a step later, in roll, each way for %lu ms, from "
                       "%lu ms after the top; the place is not held, cut %.0f cm away",
                  probe_deg, (unsigned long)HOP_PROBE_STEP_MS, (unsigned long)HOP_PROBE_LEAD_MS,
                  POS_MAX_AWAY_M * 100.0f);
@@ -2031,7 +2031,8 @@ static void hop(long top, long hold_ms, long free_from, float lean_roll_deg, flo
             if (probe_deg > 0 && top_at_ms >= 0 && t >= top_at_ms + HOP_PROBE_LEAD_MS) {
                 const uint32_t step = (t - (uint32_t)top_at_ms - HOP_PROBE_LEAD_MS) / HOP_PROBE_STEP_MS;
                 if (step < HOP_PROBE_STEPS) {
-                    probe[step < HOP_PROBE_STEPS / 2 ? 1 : 0] = probe_deg * HOP_PROBE_SIGNS[step % 4];
+                    probe[1] = step < 4 ? probe_deg * HOP_PROBE_SIGNS[step] : 0;
+                    probe[0] = step > 0 ? probe_deg * HOP_PROBE_SIGNS[step - 1] : 0;
                 }
             }
             target[0] = level[0] + position.lean[0] + probe[0];

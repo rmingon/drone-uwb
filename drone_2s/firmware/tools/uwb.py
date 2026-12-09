@@ -116,13 +116,14 @@ HEADING_MOVING_MPS = 0.10
 HEADING_JOIN_S = 0.3
 HEADING_MAX_BEND = 0.15
 HEADING_MAX_OFF_SQUARE_DEG = 30.0
-PROBE_DELAYS_S = (0.04, 0.08, 0.12, 0.16)
+PROBE_DELAYS_S = (0.06,)
 PROBE_MIN_POSITIONS = 30
 PROBE_MIN_SCALE = 0.5
 PROBE_MAX_SCALE = 1.6
 PROBE_MAX_MISFIT_M = 0.06
-PROBE_MIN_GAIN = 1.12
-PROBE_MIN_MIRROR_GAIN = 1.12
+PROBE_MIN_GAIN = 1.2
+PROBE_MIN_MIRROR_GAIN = 1.2
+SETTLING = 0x20
 
 
 def least_squares(columns, values):
@@ -253,7 +254,8 @@ def heading_from_flight(recording):
     rows = recording["attitude_samples"]
     per_deg = recording["units_per_deg"]
     first = math.ceil(recording["pre_ms"] / 1000.0 / dt)
-    last = min(len(rows), int((recording["pre_ms"] + recording["pulse_ms"]) / 1000.0 / dt))
+    flown_s = sum(1 for sample in recording["samples"] if not sample[3] & SETTLING) / recording["rate_hz"]
+    last = min(len(rows), int((recording["pre_ms"] + recording["pulse_ms"]) / 1000.0 / dt), int(flown_s / dt))
     felt = []
     speed = [0.0, 0.0]
     place = [0.0, 0.0]

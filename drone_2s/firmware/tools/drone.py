@@ -591,7 +591,7 @@ def run_heading(link, cue, survey):
     print(f"saved to {uwb.anchors_path()}", flush=True)
 
 
-PROBE_HOLD_MS = 3000
+PROBE_HOLD_MS = 2600
 CEILING_SAMPLES = 4
 CEILING_MAX_AGE_S = 0.4
 CEILING_UNDER_ANCHORS_M = 0.15
@@ -761,8 +761,8 @@ def main():
                         help="for hop: the most the drone leans to hold its place, degrees (2 by default, 4 at "
                              "most)")
     parser.add_argument("--probe", type=float, default=0.0,
-                        help="for hop: degrees the drone leans by itself at the top, each way in pitch then in "
-                             "roll, so that its heading in the anchors' plan is worked out from the flight (0: "
+                        help="for hop: degrees the drone leans by itself at the top, each way in pitch and, a "
+                             "step later, in roll, so that its heading in the anchors' plan is worked out from the flight (0: "
                              "none; 5 to start with, 6 at most; the place is not held meanwhile)")
     parser.add_argument("--ceiling", type=float, default=0.0,
                         help="for hop: centimetres up, as the anchors see it, over which the drone is called down "
