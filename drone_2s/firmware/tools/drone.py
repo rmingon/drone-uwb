@@ -295,6 +295,7 @@ def start_positions(link, raw=False, survey=True):
 
 
 LINK_CHECK_S = 3.0
+LINK_MIN_RANGES = 20
 
 
 def check_links(positions, needed):
@@ -311,9 +312,10 @@ def check_links(positions, needed):
             print(f"anchor {anchor}: no range in {LINK_CHECK_S:.0f} s", flush=True)
             poor.append(anchor)
         else:
+            weak = blur > uwb.MAX_BLUR_DB or count < LINK_MIN_RANGES
             print(f"anchor {anchor}: {count} ranges in {LINK_CHECK_S:.0f} s, the first path is {blur:.1f} dB under "
-                  f"the whole signal" + (" (poor)" if blur > uwb.MAX_BLUR_DB else ""), flush=True)
-            if blur > uwb.MAX_BLUR_DB:
+                  f"the whole signal" + (" (poor)" if weak else ""), flush=True)
+            if weak:
                 poor.append(anchor)
     if poor and needed:
         sys.exit("the link to anchor " + ", ".join(str(a) for a in poor) + " is poor, the place cannot be held: "
